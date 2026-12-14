@@ -42,7 +42,7 @@ Four images are published to the GitHub Container Registry under `neolabhq/sandb
 
 | Tag | Contents | Use when |
 |-----|----------|----------|
-| `neolabhq/sandbox:base` | `devcontainers/base:trixie` + mise (Node/Python/Go) + nix + devbox + Homebrew + gh CLI + apt top-up list + dvc/yq | You need a clean multi-language base without agents |
+| `neolabhq/sandbox:base` | `devcontainers/base:trixie` + mise (Node/Python/Go) + nix + devbox + Homebrew + gh CLI + apt top-up list + dvc/yq + venom | You need a clean multi-language base without agents |
 | `neolabhq/sandbox:agents` | `:base` + Claude Code + OpenCode + Gemini CLI + Codex + codemap + gopls + pyright + typescript-language-server + docker-mcp | You want agents and code-intelligence tools without Claude and MCP preconfiguration |
 | `neolabhq/sandbox:latest` | `:agents` + pre-configured Claude Code settings + entrypoint autodetection | The default — everything wired up |
 | `neolabhq/sandbox:universal` | `:latest` + Java + Rust + Zig + .NET SDK (via mise) + PHP + Composer (via apt/installer) + jdtls (Java LSP) | Drop-in replacement for `devcontainers/universal` with the broader language stack |
@@ -635,6 +635,7 @@ The exact resolved versions depend on when the image was built.
 | `jq` | JSON processor |
 | `dvc` | Data version control |
 | `yq` | YAML / JSON processor |
+| `venom` | Integration test runner ([ovh/venom](https://github.com/ovh/venom)); latest release at build time, in `/opt/venom` |
 | `bun` | Alternative JS runtime and package manager |
 | `just` (`rust-just`) | Task runner |
 | `git` | Version control |

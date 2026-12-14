@@ -300,6 +300,26 @@ USER root
 RUN pip3 install --no-cache-dir --break-system-packages dvc yq
 
 ###############################################################################
+# venom CLI (https://github.com/ovh/venom) - integration test runner.
+#
+# Standalone release binary installed into /opt/venom, which is put on PATH.
+# TARGETARCH is supplied by BuildKit (`amd64` / `arm64`) and lines up with the
+# upstream asset names (venom.linux-amd64 / venom.linux-arm64), so one RUN
+# covers both published platforms. The trailing `venom version` gate turns a
+# 404 or wrong-architecture asset into a hard build failure.
+###############################################################################
+ARG TARGETARCH
+ENV VENOM_CLI_DIR=/opt/venom
+ENV PATH="${VENOM_CLI_DIR}:${PATH}"
+
+RUN mkdir -p "${VENOM_CLI_DIR}" \
+    && curl --retry 3 --retry-connrefused -fsSL \
+         "https://github.com/ovh/venom/releases/latest/download/venom.linux-${TARGETARCH}" \
+         -o "${VENOM_CLI_DIR}/venom" \
+    && chmod +x "${VENOM_CLI_DIR}/venom" \
+    && venom version
+
+###############################################################################
 # Final user. base:trixie defaults to `vscode` (UID/GID 1000) but make the
 # contract explicit so Dockerfile.agents and the final Dockerfile inherit a
 # known starting user.
