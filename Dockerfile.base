@@ -120,10 +120,32 @@ RUN apt-get update \
        retry \
        python3 \
        python3-pip \
+       bat \
+       eza \
+       fd-find \
+       ripgrep \
+       sd \
+       procs \
+       hyperfine \
+       xh \
        && apt-get -y upgrade --no-install-recommends \
        && apt-get autoremove -y \
        && apt-get clean \
        && rm -rf /var/lib/apt/lists/*
+
+###############################################################################
+# Modern Unix tools (https://github.com/ibraheemdev/modern-unix).
+#
+# Agent-relevant subset only (bat, eza, fd, ripgrep, sd, procs, hyperfine, xh),
+# installed from the apt list above. Debian renames two binaries to avoid
+# name clashes (`batcat`, `fdfind`); /usr/local/bin symlinks restore the
+# canonical names. The trailing version checks fail the build if a binary or
+# symlink is missing.
+###############################################################################
+RUN ln -s /usr/bin/batcat /usr/local/bin/bat \
+       && ln -s /usr/bin/fdfind /usr/local/bin/fd \
+       && bat --version && fd --version && rg --version && eza --version \
+       && sd --version && procs --version && hyperfine --version && xh --version
 
 ###############################################################################
 # GitHub CLI (`gh`).

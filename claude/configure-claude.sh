@@ -23,7 +23,7 @@ if [ ! -f ~/.claude/settings.json ]; then
         "hooks": [
           {
             "type": "command",
-            "command": "echo 'codemap . && git diff:' && git diff --stat && echo 'git status:' && git status"
+            "command": "echo 'codemap . && git diff:' && git diff --stat && echo 'git status:' && git status && echo 'Modern CLI tools are installed. Prefer them over the default tools when they fit the task better: rg (ripgrep) over grep, fd over find, bat over cat, eza over ls, sd over sed for find-and-replace, procs over ps, hyperfine over time for benchmarks, xh over curl for HTTP API calls.'"
           }
         ]
       }
