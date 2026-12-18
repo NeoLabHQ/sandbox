@@ -28,6 +28,7 @@ Development sandbox image based on official Microsoft's [devcontainers:base](htt
 - Shells preinstalled: bash, fish, zsh (and Oh My Zsh!)
 - Version/Package managers preinstalled: nvm, pyenv, rbenv, sdkman, conda, brew
 - Enviroment managers: [mise](https://mise.jdx.dev), nix, [devbox](https://github.com/jetify-com/devbox)
+- [Modern Unix](https://github.com/ibraheemdev/modern-unix) CLI tools for agents: bat, eza, fd, ripgrep, sd, procs, hyperfine, xh
 - Majority of defult tools and packages that need for regular development: git, gh, jq, dvc, make, just, etc.
 - All images validated using [Trivy Vulnarability Scanner](https://github.com/aquasecurity/trivy) and [Hadolint](https://github.com/hadolint/hadolint)
 
@@ -42,7 +43,7 @@ Four images are published to the GitHub Container Registry under `neolabhq/sandb
 
 | Tag | Contents | Use when |
 |-----|----------|----------|
-| `neolabhq/sandbox:base` | `devcontainers/base:trixie` + mise (Node/Python/Go) + nix + devbox + Homebrew + gh CLI + apt top-up list + dvc/yq + venom | You need a clean multi-language base without agents |
+| `neolabhq/sandbox:base` | `devcontainers/base:trixie` + mise (Node/Python/Go) + nix + devbox + Homebrew + gh CLI + apt top-up list + dvc/yq + venom + modern CLI tools | You need a clean multi-language base without agents |
 | `neolabhq/sandbox:agents` | `:base` + Claude Code + OpenCode + Gemini CLI + Codex + codemap + gopls + pyright + typescript-language-server + docker-mcp | You want agents and code-intelligence tools without Claude and MCP preconfiguration |
 | `neolabhq/sandbox:latest` | `:agents` + pre-configured Claude Code settings + entrypoint autodetection | The default — everything wired up |
 | `neolabhq/sandbox:universal` | `:latest` + Java + Rust + Zig + .NET SDK (via mise) + PHP + Composer (via apt/installer) + jdtls (Java LSP) | Drop-in replacement for `devcontainers/universal` with the broader language stack |
@@ -626,6 +627,22 @@ The exact resolved versions depend on when the image was built.
 | pyright | Python | `pyright` | `pyright --version` | `:agents` and above |
 | jdtls (Eclipse JDT) | Java | `jdtls` | `jdtls --help` | `:universal` only — co-located with the Temurin JVM it needs to launch |
 | typescript-language-server | TypeScript / JavaScript | `typescript-language-server` | `typescript-language-server --version` | `:agents` and above |
+
+### Modern Unix tools
+
+The `:base` image (and every image built on it) includes the agent-friendly subset of the [Modern Unix](https://github.com/ibraheemdev/modern-unix) project, installed from Debian apt. Debian's `batcat` and `fdfind` are symlinked to `bat` and `fd`. Interactive, TUI-only and purely visual tools from that list are intentionally left out. The default SessionStart hook in `claude/configure-claude.sh` tells Claude Code to prefer these tools over the defaults when they fit better.
+
+| Tool | Replaces | Why it is better |
+|------|----------|------------------|
+| [`ripgrep`](https://github.com/BurntSushi/ripgrep) (`rg`) | `grep` | Recursive by default, respects `.gitignore`, and is much faster on large trees. |
+| [`fd`](https://github.com/sharkdp/fd) | `find` | Simple syntax, ignores `.gitignore`d and hidden files by default, and is faster. |
+| [`bat`](https://github.com/sharkdp/bat) | `cat` | Syntax highlighting, line numbers, and `--line-range` for reading part of a file. |
+| [`eza`](https://github.com/eza-community/eza) | `ls` | Git status column, tree view (`--tree`), and clearer metadata. |
+| [`sd`](https://github.com/chmln/sd) | `sed` (find and replace) | Plain `sd 'find' 'replace' file` syntax instead of `sed s///`, with `-F` for literal (non-regex) strings. |
+| [`procs`](https://github.com/dalance/procs) | `ps` | Readable columns, keyword search across processes, and `--json` output. |
+| [`hyperfine`](https://github.com/sharkdp/hyperfine) | `time` | Repeated runs with statistics, warmup, and JSON/Markdown export. |
+| [`xh`](https://github.com/ducaale/xh) | `curl` (HTTP API calls) | Concise request syntax, JSON by default, and formatted responses. |
+
 
 ### Other tools
 
