@@ -14,4 +14,5 @@ if [ -z "$cid" ]; then
   cid="$(find_container "$instance")"
   [ -n "$cid" ] || { log "no container for instance $instance; nothing to remove"; exit 0; }
 fi
+log "removing container ${cid:0:12}"
 docker rm -f "$cid" >/dev/null

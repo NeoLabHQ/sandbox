@@ -11,7 +11,8 @@ Development container for agents and people, that not allow agents to break your
 [Quick Start](#quick-start) •
 [Enviroment variables](#enviroment-variables) •
 [Language Version Managment](#language-version-managment) •
-[Using as a devcontainer](#using-as-a-devcontainer)
+[Using as a devcontainer](#using-as-a-devcontainer) •
+[Using with Orca](#using-with-orca) •
 [Tools included](#tools-included) •
 
 </div>
@@ -544,6 +545,87 @@ Add the symlink to `.gitignore`. It is created inside the working tree, so `git 
 
 **Warning.** This configuration only works when the workspace folder **is** a git repository, and — for a worktree — when its main repository is also present on the host. `initializeCommand` runs `git rev-parse`, which fails in a folder that is not a git repository: no symlink is created, the `mounts` source is then missing, and because devcontainer `mounts` entries are emitted as `--mount type=bind`, Docker **hard-errors and the container will not start** — unlike plain `docker run -v`, which silently creates a root-owned empty directory on the host when the source is missing. In a regular, non-worktree repository this is harmless: the symlink points at that repository's own `.git`, and `postStartCommand` does nothing.
 
+
+## Using with Orca
+
+You can run this sandbox image as a per-workspace devcontainer in [Orca](https://github.com/stablyai/orca). Each Orca workspace (git worktree) created with the devcontainer recipe gets its own container.
+
+- **Agent isolation:** every workspace you create gets its own worktree and container.
+- **Terminal tabs and agents:** every tab, agent, and chat you open in that workspace runs inside the same container. Opening a tab starts another shell in it.
+- **Delete the workspace:** the destroy script removes the container. Your repository and the worktrees folder stay on your machine.
+
+**Prerequisites.** The `.orca/` scripts run on your host, not in the container. `docker`, the [`devcontainer` CLI](https://github.com/devcontainers/cli), and `node` must be on the `PATH` of the Orca app.
+
+### Step 1: Add `.devcontainer/devcontainer.json`
+
+`.devcontainer/devcontainer.json`:
+
+```jsonc
+{
+  "name": "Agent Sandbox (Orca)",
+  "image": "neolabhq/sandbox:latest",
+  "features": {
+    "ghcr.io/devcontainers/features/docker-outside-of-docker:1": {
+      "moby": false
+    }
+  },
+  "remoteUser": "vscode",
+
+  // The repo is mounted at the same absolute path as on the host, so git paths
+  // match on both sides.
+  "workspaceMount": "source=${localWorkspaceFolder},target=${localWorkspaceFolder},type=bind",
+  "workspaceFolder": "${localWorkspaceFolder}",
+  // Worktrees live outside the repo, in a folder mounted at the same path.
+  "mounts": [
+    "source=${localEnv:ORCA_WORKTREES_DIR},target=${localEnv:ORCA_WORKTREES_DIR},type=bind"
+  ],
+
+  // Publish the Orca server port on the host's loopback interface only.
+  "runArgs": [
+    "-p", "127.0.0.1:${localEnv:ORCA_SERVE_PORT}:${localEnv:ORCA_SERVE_PORT}"
+  ],
+
+  "containerEnv": {
+    "ORCA_SERVE_PORT": "${localEnv:ORCA_SERVE_PORT}",
+    "ORCA_REPO_ROOT": "${localWorkspaceFolder}",
+    "ORCA_WORKTREES_DIR": "${localEnv:ORCA_WORKTREES_DIR}",
+    "CLAUDE_CODE_OAUTH_TOKEN": "${localEnv:CLAUDE_CODE_OAUTH_TOKEN}",
+    "ANTHROPIC_API_KEY": "${localEnv:ANTHROPIC_API_KEY}",
+    "CONTEXT7_API_KEY": "${localEnv:CONTEXT7_API_KEY}"
+  }
+}
+```
+
+The `.orca/` scripts set `ORCA_SERVE_PORT` and `ORCA_WORKTREES_DIR` before they run `devcontainer up`. By default, worktrees go to `<repo>-worktrees`; set `ORCA_WORKTREES_DIR` to an absolute path outside the repo to change that.
+
+### Step 2: Add `orca.yaml`
+
+`orca.yaml` at the repository root:
+
+```yaml
+environmentRecipes:
+  - id: devcontainer
+    name: Dev container (local)
+    create: ./.orca/devcontainer-create.sh
+    suspend: ./.orca/devcontainer-suspend.sh
+    resume: ./.orca/devcontainer-resume.sh
+    destroy: ./.orca/devcontainer-destroy.sh
+    timeoutSeconds:
+      create: 1800 # first image pull + Orca server download
+      resume: 300
+      destroy: 120
+```
+
+**Warning.** Orca reads `environmentRecipes` from the primary branch's checkout. Until `orca.yaml` and `.orca/` are merged into your main/master (default) branch, the recipe does not appear in Orca.
+
+### Step 3: Copy the `.orca/` folder
+
+Copy the [.orca/](https://github.com/NeoLabHQ/sandbox/tree/master/.orca) folder from this repository into the root of the repository where you set up the sandbox, keeping the mode bits so the `devcontainer-*.sh` scripts stay executable.
+
+### Step 4: Start the workspace in Orca
+
+1. **Turn on Cloud VM.** Go to **Settings → Experimental** and enable **Cloud VM**. While it is off, Orca hides the recipe options under **Run on** in the create worktree dialog. This feature is experimental in Orca.
+2. **Create a new workspace (worktree).** In the create dialog, choose the **Dev container (local)** recipe under **Run on**.
 
 ---
 
