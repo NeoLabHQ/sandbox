@@ -3,6 +3,8 @@
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
+require_tools
+load_shell_env
 repo="$(pwd -P)"
 id="${ORCA_VM_INSTANCE_ID:?ORCA_VM_INSTANCE_ID not set}"
 
@@ -29,5 +31,6 @@ cid="$(dc_up "$repo" "$id")" || exit 1
 trap 'log "create failed; removing $cid"; docker rm -f "$cid" >/dev/null 2>&1 || true' ERR
 
 ensure_orca_server "$cid"
+prepare_container "$cid" "$repo"
 link_workspace_dir "$cid" "$ORCA_WORKTREES_DIR"
 start_orca_serve "$cid" "$repo" "$ORCA_SERVE_PORT"
