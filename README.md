@@ -40,7 +40,7 @@ The base OS is Debian 13 (trixie). The non-root user inside the container is `vs
 
 ## Image variants and tags
 
-Five images are published to the GitHub Container Registry under `neolabhq/sandbox`:
+Six images are published to the GitHub Container Registry under `neolabhq/sandbox`:
 
 | Tag | Contents | Use when |
 |-----|----------|----------|
@@ -48,9 +48,10 @@ Five images are published to the GitHub Container Registry under `neolabhq/sandb
 | `neolabhq/sandbox:agents` | `:base` + Claude Code + OpenCode + Gemini CLI + Codex + codemap + gopls + pyright + typescript-language-server + docker-mcp | You want agents and code-intelligence tools without Claude and MCP preconfiguration |
 | `neolabhq/sandbox:latest` | `:agents` + pre-configured Claude Code settings + entrypoint autodetection | The default — everything wired up |
 | `neolabhq/sandbox:devcontainer-dod` | `:latest` + Docker CLI, Buildx and Compose from the [docker-outside-of-docker](https://github.com/devcontainers/features/tree/main/src/docker-outside-of-docker) feature + its devcontainer settings | You use devcontainers or Orca and want agents to use the Docker daemon of your host |
+| `neolabhq/sandbox:devops` | `:devcontainer-dod` + k3d, kubectl, Helm, promtool and LuaJIT (via Homebrew) | You work on Kubernetes manifests, Helm charts, Prometheus rules or Argo CD health checks |
 | `neolabhq/sandbox:universal` | `:latest` + Java + Rust + Zig + .NET SDK (via mise) + PHP + Composer (via apt/installer) + jdtls (Java LSP) | Drop-in replacement for `devcontainers/universal` with the broader language stack |
 
-All five variants are published for `linux/amd64` and `linux/arm64`.
+All six variants are published for `linux/amd64` and `linux/arm64`.
 
 ---
 
@@ -702,6 +703,7 @@ neolabhq/sandbox:agents-<sha>
 neolabhq/sandbox:latest-<sha>
 neolabhq/sandbox:devcontainer-dod-<sha>
 neolabhq/sandbox:universal-<sha>
+neolabhq/sandbox:devops-<sha>
 ```
 
 These tags are never overwritten. If a moving tag regresses — whether from a change in this repo or an upstream Microsoft rebuild flowing through the floating `base:trixie` pin — restore service by re-tagging the last known-good SHA variant back to the moving tag:
@@ -712,7 +714,7 @@ docker buildx imagetools create \
   neolabhq/sandbox:latest-<previous-good-sha>
 ```
 
-This operation is atomic at the registry level and requires no rebuild. The same pattern applies to `:base`, `:agents`, `:devcontainer-dod`, and `:universal`.
+This operation is atomic at the registry level and requires no rebuild. The same pattern applies to `:base`, `:agents`, `:devcontainer-dod`, `:universal`, and `:devops`.
 
 For an upstream Microsoft regression (the floating `base:trixie` tag rebuilt with a bad layer), the `build-base` CI job records the resolved upstream digest as an OCI annotation on `:base`. Emergency-pin `Dockerfile.base` to `mcr.microsoft.com/devcontainers/base:trixie@sha256:<last-good>` recorded there, then revert to the floating tag once upstream stabilizes.
 
@@ -737,6 +739,45 @@ Language runtimes are managed by [`mise`](https://mise.jdx.dev) — a single Rus
 | `:universal` only | .NET SDK | Microsoft apt repo | Current LTS .NET SDK; verify at build time |
 
 The exact resolved versions depend on when the image was built. 
+
+### DevOps tools
+
+Installed with Homebrew in `:devops` only. The exact versions depend on when the image was built.
+
+| Tool | Purpose | Verify |
+|------|---------|--------|
+| [`k3d`](https://k3d.io) | Local Kubernetes clusters (k3s) in Docker | `k3d version` |
+| `kubectl` | Kubernetes CLI | `kubectl version --client` |
+| `helm` | Kubernetes package manager | `helm version` |
+| `promtool` | Checks and tests Prometheus configuration and rules; the Prometheus server is removed | `promtool --version` |
+| `luajit` | Lua 5.1, the dialect of Argo CD's health checks | `luajit -v` |
+
+#### Local clusters
+
+To use `neolabhq/sandbox:devops`, set it as the `image` in any devcontainer configuration on this page that uses `:devcontainer-dod`. The warning about Docker access above applies to it too. As with `:devcontainer-dod`, a plain `docker run` gets no Docker socket, so k3d has no daemon to use there.
+
+```bash
+promtool check rules rules.yaml   # the Prometheus server itself is not included
+k3d cluster create dev
+kubectl get nodes
+```
+
+k3d creates the cluster as containers on your host's Docker daemon, next to the sandbox rather than inside it. The cluster therefore keeps running after the sandbox is removed, until you run `k3d cluster delete dev`.
+
+**If `kubectl` cannot reach the cluster.** The API server address that k3d writes to the kubeconfig is a host address, which is not always reachable from inside the sandbox. It worked unchanged when tested on Docker Desktop; other Docker setups were not tested. To bypass the host, connect the sandbox to the cluster's network and use the load balancer's name:
+
+```bash
+docker network connect k3d-dev "$(hostname)"
+kubectl config set-cluster k3d-dev --server=https://k3d-dev-serverlb:6443
+```
+
+Disconnect before deleting the cluster, so that its network can be removed:
+
+```bash
+docker network disconnect k3d-dev "$(hostname)"
+k3d cluster delete dev
+```
+
 ### Version managers
 
 | Tool | Purpose | Verify |

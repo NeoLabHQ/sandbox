@@ -1,8 +1,8 @@
 # yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
 ###############################################################################
 # docker-publish.yml — multi-job CI workflow that builds, scans, and publishes
-# the image chain (base -> agents -> final -> universal, devcontainer-dod) to
-# ${{ env.IMAGE_NAME }}.
+# the image chain (base -> agents -> final -> universal, devcontainer-dod ->
+# devops) to ${{ env.IMAGE_NAME }}.
 #
 # Pipeline shape:
 #   1. build-base    — Dockerfile.base   -> ${{ env.IMAGE_NAME }}:base
@@ -27,6 +27,9 @@
 #                       the devcontainer CLI, which bakes in the
 #                       docker-outside-of-docker feature; runs in parallel with
 #                       job 4)
+#   6. build-devops  — Dockerfile.devops -> ${{ env.IMAGE_NAME }}:devops
+#                      (consumes :devcontainer-dod@sha256:<digest> from job 5
+#                       via build-arg; adds k3d/kubectl/helm/promtool/luajit)
 #
 # Why sequential? Each layer FROMs the prior one. Job N+1 cannot start until
 # Job N has pushed the digest it must pull from. `needs:` enforces order and
@@ -41,11 +44,13 @@
 # scan image and uploaded as a workflow artifact for supply-chain audit.
 #
 # Why both moving and SHA-suffixed tags? The moving tag (`:base`, `:agents`,
-# `:latest`, `:universal`, `:devcontainer-dod`) is what humans and devcontainers
-# consume. The immutable `:base-<sha>` / `:agents-<sha>` / `:latest-<sha>` /
-# `:universal-<sha>` / `:devcontainer-dod-<sha>` tag is the rollback anchor — if a bad image lands on a
-# moving tag, `docker buildx imagetools create` can re-point it to the
-# last-known-good SHA tag without rebuilding (see the Rollback plan in
+# `:latest`, `:universal`, `:devcontainer-dod`, `:devops`) is what humans and
+# devcontainers consume. The immutable `:base-<sha>` / `:agents-<sha>` /
+# `:latest-<sha>` /
+# `:universal-<sha>` / `:devcontainer-dod-<sha>` / `:devops-<sha>` tag is the
+# rollback anchor — if a bad image lands on a moving tag,
+# `docker buildx imagetools create` can re-point it to the last-known-good SHA
+# tag without rebuilding (see the Rollback plan in
 # .specs/tasks/draft/switch-base-image.md Step 5).
 #
 # Rationale, action choices, and design decisions live in:
@@ -90,6 +95,8 @@ permissions:
 # only here) means a fork or rename only needs to touch one line.
 env:
   IMAGE_NAME: neolabhq/sandbox
+  # Anchor: https://github.com/devcontainers/cli/releases/tag/v0.93.0
+  DEVCONTAINER_CLI_VERSION: 0.93.0
 
 # Serialize publish runs per-ref to protect the moving tag from race conditions.
 # cancel-in-progress: false ensures an in-flight publish completes before the
@@ -105,7 +112,8 @@ concurrency:
 # hadolint failure short-circuits the entire pipeline before any image is built.
 #
 # Build jobs are structured identically (build-devcontainer-dod runs the
-# devcontainer CLI in steps 5 and 9, and checks the image between 8 and 9):
+# devcontainer CLI in steps 5 and 9; it and build-devops check the image
+# between 8 and 9):
 #   1. Checkout
 #   2. Set up QEMU + buildx (multi-arch)
 #   3. Login to GHCR (using GITHUB_TOKEN — no DockerHub credentials required)
@@ -695,9 +703,8 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-final
     environment: Production
-    env:
-      # Anchor: https://github.com/devcontainers/cli/releases/tag/v0.93.0
-      DEVCONTAINER_CLI_VERSION: 0.93.0
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -826,4 +833,135 @@ jobs:
             echo ""
             echo "Rollback: re-point :devcontainer-dod to a previous SHA-anchored tag with"
             echo '`docker buildx imagetools create -t ${{ env.IMAGE_NAME }}:devcontainer-dod ${{ env.IMAGE_NAME }}:devcontainer-dod-<previous-sha>`'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # build-devops
+  #
+  # Depends on build-devcontainer-dod. Pins DEVCONTAINER_DOD_IMAGE to the
+  # by-digest reference of the just-pushed :devcontainer-dod image. Publishes
+  # :devops (moving) plus :devops-<sha> for rollback.
+  #
+  # `:devops` adds Kubernetes and monitoring-config tools. It builds on the
+  # Docker-enabled variant because k3d needs a Docker daemon. Same
+  # build/scan/push shape as the other jobs.
+  # ───────────────────────────────────────────────────────────────────────────
+  build-devops:
+    name: Build & publish :devops
+    runs-on: ubuntu-latest
+    needs: build-devcontainer-dod
+    environment: Production
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Install devcontainer CLI
+        run: npm install -g "@devcontainers/cli@${DEVCONTAINER_CLI_VERSION}"
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            # Moving tag only on default-branch pushes; v* tag pushes emit semver + SHA tags only.
+            type=raw,value=devops,enable={{is_default_branch}}
+            type=raw,value=devops-{{sha}}
+            type=semver,pattern=devops-{{version}}
+            type=semver,pattern=devops-{{major}}.{{minor}}
+            type=ref,event=branch,prefix=devops-
+          labels: |
+            org.opencontainers.image.title=neolabhq-sandbox-devops
+            org.opencontainers.image.description=NeoLabHQ sandbox devops layer (:devcontainer-dod + k3d, kubectl, helm, promtool and luajit via Homebrew)
+
+      - name: Build for scan (amd64, no push)
+        id: build-scan
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.devops
+          platforms: linux/amd64
+          load: true
+          push: false
+          build-args: |
+            DEVCONTAINER_DOD_IMAGE=${{ env.IMAGE_NAME }}:devcontainer-dod@${{ needs.build-devcontainer-dod.outputs.digest }}
+          tags: ${{ env.IMAGE_NAME }}:devops-scan-${{ github.sha }}
+          # Force every upstream dependency to be re-resolved
+          no-cache: true
+
+      # trivy-action pinned to v0.36.0; see anchor in build-base job.
+      - name: Trivy vulnerability scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE_NAME }}:devops-scan-${{ github.sha }}
+          format: sarif
+          output: trivy-devops.sarif
+          severity: CRITICAL,HIGH
+          exit-code: '0' # Ignore vulnarabilities for initial versions
+          ignore-unfixed: true
+          vuln-type: os,library
+
+      - name: Upload Trivy SARIF to Security tab
+        if: always()
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy-devops.sarif
+          category: trivy-devops
+
+      - name: Generate SBOM (SPDX)
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ env.IMAGE_NAME }}:devops-scan-${{ github.sha }}
+          format: spdx-json
+          output-file: sbom-devops.spdx.json
+          upload-artifact: true
+          upload-artifact-retention: 30
+
+      # Last gate before any tag moves: the image must still carry the parent's
+      # `devcontainer.metadata` label and run without a per-project build.
+      - name: Check that devcontainer up runs the image as-is
+        run: ./devcontainer-dod/check-image.sh "${IMAGE_NAME}:devops-scan-${GITHUB_SHA}"
+
+      # Build reuses the amd64 layers the scan step just wrote to the job's builder cache
+      - name: Build & push multi-arch
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.devops
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: mode=max
+          sbom: true
+          build-args: |
+            DEVCONTAINER_DOD_IMAGE=${{ env.IMAGE_NAME }}:devcontainer-dod@${{ needs.build-devcontainer-dod.outputs.digest }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Summary
+        run: |
+          {
+            echo "### :devops published"
+            echo ""
+            echo "- Built FROM: \`${{ env.IMAGE_NAME }}:devcontainer-dod@${{ needs.build-devcontainer-dod.outputs.digest }}\`"
+            echo "- Digest: \`${{ steps.push.outputs.digest }}\`"
+            echo "- Tags:"
+            echo '```'
+            echo "${{ steps.meta.outputs.tags }}"
+            echo '```'
+            echo ""
+            echo "Rollback: re-point :devops to a previous SHA-anchored tag with"
+            echo '`docker buildx imagetools create -t ${{ env.IMAGE_NAME }}:devops ${{ env.IMAGE_NAME }}:devops-<previous-sha>`'
           } >> "$GITHUB_STEP_SUMMARY"

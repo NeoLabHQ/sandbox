@@ -62,3 +62,11 @@ jobs:
           failure-threshold: warning
           override-error: DL4006
           ignore: DL3008,SC2016,DL3013,DL3016
+
+      - name: Lint Dockerfile.devops
+        uses: hadolint/hadolint-action@v3.3.0
+        with:
+          dockerfile: Dockerfile.devops
+          failure-threshold: warning
+          override-error: DL4006
+          ignore: DL3008,SC2016,DL3013,DL3016

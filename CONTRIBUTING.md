@@ -36,6 +36,16 @@ The feature version is pinned in `devcontainer-dod/devcontainer-lock.json`. To
 move to the newest release of that major version, run
 `devcontainer upgrade --workspace-folder . --config devcontainer-dod/devcontainer.json`.
 
+`neolabhq/sandbox:devops` is built on top of `:devcontainer-dod` (step 4):
+
+```bash
+# 5. Build the devops image
+docker build -f Dockerfile.devops -t neolabhq/sandbox:devops .
+
+# Check that it still behaves like :devcontainer-dod
+./devcontainer-dod/check-image.sh neolabhq/sandbox:devops
+```
+
 To pass a custom base image (e.g., a locally-built variant):
 
 ```bash

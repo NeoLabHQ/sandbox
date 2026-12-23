@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Checks that `devcontainer up` runs a locally available :devcontainer-dod image
-# as-is. CI runs it before pushing; needs docker, jq and the devcontainer CLI.
+# Checks that `devcontainer up` runs a locally available :devcontainer-dod image,
+# or one built FROM it, as-is. CI runs it before pushing;
+# needs docker, jq and the devcontainer CLI.
 #
 # Usage: devcontainer-dod/check-image.sh <image>
 set -euo pipefail
