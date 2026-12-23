@@ -7,22 +7,27 @@
 //   3. Worktrees live OUTSIDE the repo, in a sibling folder (default
 //      <repo>-worktrees, created by the create script) that is also mounted at
 //      the same path. The repo's .git is mounted with the repo, so no
-//      initializeCommand / /git/common mount is needed: each worktree's .git
+//      /git/common mount is needed: each worktree's .git
 //      file points at <repo>/.git/worktrees/<name>, valid on host and container.
 {
   "name": "Agent Sandbox",
-  "image": "neolabhq/sandbox:latest",
-  "features": {
-    "ghcr.io/devcontainers/features/docker-outside-of-docker:1": {
-      "moby": false
-    }
-  },
+  "image": "neolabhq/sandbox:devcontainer-dod",
   "remoteUser": "vscode",
 
   "workspaceMount": "source=${localWorkspaceFolder},target=${localWorkspaceFolder},type=bind",
   "workspaceFolder": "${localWorkspaceFolder}",
+  // Runs on the host: bind mounts fail if the source is missing.
+  "initializeCommand": "mkdir -p ~/.claude/rules ~/.claude/skills ~/.claude/agents ~/.claude/commands ~/.claude/projects && touch ~/.claude/CLAUDE.md",
   "mounts": [
-    "source=${localEnv:ORCA_WORKTREES_DIR},target=${localEnv:ORCA_WORKTREES_DIR},type=bind"
+    "source=${localEnv:ORCA_WORKTREES_DIR},target=${localEnv:ORCA_WORKTREES_DIR},type=bind",
+    "source=sandbox-claude-runtime,target=/home/vscode/.local/share/claude,type=volume",
+    "source=sandbox-claude-plugins,target=/home/vscode/.claude/plugins,type=volume",
+    "source=${localEnv:HOME}/.claude/CLAUDE.md,target=/home/vscode/.claude/CLAUDE.md,type=bind",
+    "source=${localEnv:HOME}/.claude/rules,target=/home/vscode/.claude/rules,type=bind",
+    "source=${localEnv:HOME}/.claude/skills,target=/home/vscode/.claude/skills,type=bind",
+    "source=${localEnv:HOME}/.claude/agents,target=/home/vscode/.claude/agents,type=bind",
+    "source=${localEnv:HOME}/.claude/commands,target=/home/vscode/.claude/commands,type=bind",
+    "source=${localEnv:HOME}/.claude/projects,target=/home/vscode/.claude/projects,type=bind"
   ],
 
   "runArgs": [

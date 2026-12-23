@@ -40,16 +40,17 @@ The base OS is Debian 13 (trixie). The non-root user inside the container is `vs
 
 ## Image variants and tags
 
-Four images are published to the GitHub Container Registry under `neolabhq/sandbox`:
+Five images are published to the GitHub Container Registry under `neolabhq/sandbox`:
 
 | Tag | Contents | Use when |
 |-----|----------|----------|
 | `neolabhq/sandbox:base` | `devcontainers/base:trixie` + mise (Node/Python/Go) + nix + devbox + Homebrew + gh CLI + apt top-up list + dvc/yq + venom + modern CLI tools | You need a clean multi-language base without agents |
 | `neolabhq/sandbox:agents` | `:base` + Claude Code + OpenCode + Gemini CLI + Codex + codemap + gopls + pyright + typescript-language-server + docker-mcp | You want agents and code-intelligence tools without Claude and MCP preconfiguration |
 | `neolabhq/sandbox:latest` | `:agents` + pre-configured Claude Code settings + entrypoint autodetection | The default — everything wired up |
+| `neolabhq/sandbox:devcontainer-dod` | `:latest` + Docker CLI, Buildx and Compose from the [docker-outside-of-docker](https://github.com/devcontainers/features/tree/main/src/docker-outside-of-docker) feature + its devcontainer settings | You use devcontainers or Orca and want agents to use the Docker daemon of your host |
 | `neolabhq/sandbox:universal` | `:latest` + Java + Rust + Zig + .NET SDK (via mise) + PHP + Composer (via apt/installer) + jdtls (Java LSP) | Drop-in replacement for `devcontainers/universal` with the broader language stack |
 
-All four variants are published for `linux/amd64` and `linux/arm64`.
+All five variants are published for `linux/amd64` and `linux/arm64`.
 
 ---
 
@@ -80,7 +81,7 @@ Without `~/.claude*` mounts, every container starts cold: no command history, no
 
 ### Using devcontainer
 
-Minimal configuration. Requires to use devcontainer cli or vscode built-in [devcontinaer](https://github.com/devcontainers/cli) integration. Devcontainer is pre-installed in VS Code/Claude/Antigravity/etc. 
+Minimal configuration. Requires to use devcontainer cli or vscode built-in [devcontainer CLI](https://github.com/devcontainers/cli) integration. Devcontainer is pre-installed in VS Code/Claude/Antigravity/etc. 
 The `docker-outside-of-docker` feature connects container agents to Docker on your host machine, allowing to start service or use testcontainers.
 
 `.devcontainer/devcontainer.json`:
@@ -88,12 +89,7 @@ The `docker-outside-of-docker` feature connects container agents to Docker on yo
 ```jsonc
 {
   "name": "Agent Sandbox",
-  "image": "neolabhq/sandbox:latest",
-	"features": {
-	  "ghcr.io/devcontainers/features/docker-outside-of-docker:1": {
-		"moby": false
-	  }
-	},
+  "image": "neolabhq/sandbox:devcontainer-dod",
   "remoteUser": "vscode",
   "containerEnv": {
     "CLAUDE_CODE_OAUTH_TOKEN": "${localEnv:CLAUDE_CODE_OAUTH_TOKEN}",
@@ -102,6 +98,8 @@ The `docker-outside-of-docker` feature connects container agents to Docker on yo
   }
 }
 ```
+
+**Warning.** `:devcontainer-dod` gives agents access to the Docker daemon of your host, which effectively means control of the host: they can start a container that mounts any host directory. If you don't need Docker inside the container, use `neolabhq/sandbox:latest` as the `image` and add `"updateRemoteUserUID": false`, to avoid unnecessary rebuilds.
 
 Launch devcontainer
 
@@ -114,7 +112,7 @@ Check started container name and attach console to it
 # List containers
 docker ps
 # Attach console to it
-docker exec -it -u "vscode" -w "/workspace/$workspace_folder_name" "$container_id" bash
+docker exec -it -u "vscode" -w "/workspaces/$workspace_folder_name" "$container_id" bash
 ```
 
 Then launch your prefered agent
@@ -122,6 +120,7 @@ Then launch your prefered agent
 ```bash
 claude
 ```
+
 
 ### Persistent Claude state
 
@@ -240,6 +239,27 @@ The details:
 - Every sandbox container on the machine then resolves to the same Claude Code binary and marketplace clone. Update the marketplace once and the update applies everywhere.
 - Combined with the persistent `-v "$HOME/.claude:/home/vscode/.claude"` bind mount, the `sandbox-claude-plugins` volume mounts inside it at `/home/vscode/.claude/plugins`. Docker resolves mounts by path depth, so both apply, but the volume shadows the host's `~/.claude/plugins/` directory — plugin state becomes machine-shared rather than host-profile-bound.
 - Docker seeds a named volume from the image once, while the volume is still empty; it never re-seeds a populated one. To pick up plugins added to `configure-claude.sh` in a later image, remove the volume so it re-seeds: `docker volume rm sandbox-claude-plugins`.
+
+### Shared Claude instructions and sessions (optional)
+
+Bind-mount selected parts of the host's `~/.claude/` to share your personal instructions and session history with every devcontainer, without sharing credentials or settings. Not needed if you already mount the whole `~/.claude` directory.
+
+```jsonc
+// Runs on the host: bind mounts fail if the source is missing.
+"initializeCommand": "mkdir -p ~/.claude/rules ~/.claude/skills ~/.claude/agents ~/.claude/commands ~/.claude/projects && touch ~/.claude/CLAUDE.md",
+"mounts": [
+  "source=${localEnv:HOME}/.claude/CLAUDE.md,target=/home/vscode/.claude/CLAUDE.md,type=bind",
+  "source=${localEnv:HOME}/.claude/rules,target=/home/vscode/.claude/rules,type=bind",
+  "source=${localEnv:HOME}/.claude/skills,target=/home/vscode/.claude/skills,type=bind",
+  "source=${localEnv:HOME}/.claude/agents,target=/home/vscode/.claude/agents,type=bind",
+  "source=${localEnv:HOME}/.claude/commands,target=/home/vscode/.claude/commands,type=bind",
+  "source=${localEnv:HOME}/.claude/projects,target=/home/vscode/.claude/projects,type=bind"
+]
+```
+
+- `CLAUDE.md`, `rules/`, `skills/`, `agents/` and `commands/` hold your personal instructions. The mounts are writable, so an agent in any container can change what Claude follows on your host. Append `,readonly` to a mount to prevent that.
+- `projects/` holds session transcripts and auto-memory, so they survive container removal. Every container can read the transcripts of all your projects.
+- Sessions are keyed by working directory path, so projects mounted at the same container path share one history.
 
 ---
 
@@ -443,19 +463,14 @@ This section describes how to consume the published image as a devcontainer base
 
 ### Quick setup
 
-Minimal configuration. The `docker-outside-of-docker` feature connects container agents to Docker on your host machine.
+The [Quick Start](#using-devcontainer-fastest) configuration plus the [shared Claude install](#shared-claude-install-optional) volumes. The image already contains the `docker-outside-of-docker` feature, so the config needs no `features`.
 
 `.devcontainer/devcontainer.json`:
 
 ```jsonc
 {
   "name": "Agent Sandbox",
-  "image": "neolabhq/sandbox:latest",
-	"features": {
-	  "ghcr.io/devcontainers/features/docker-outside-of-docker:1": {
-		"moby": false
-	  }
-	},
+  "image": "neolabhq/sandbox:devcontainer-dod",
   "mounts": [
     "source=sandbox-claude-runtime,target=/home/vscode/.local/share/claude,type=volume",
     "source=sandbox-claude-plugins,target=/home/vscode/.claude/plugins,type=volume"
@@ -478,12 +493,7 @@ For projects that want MCP servers proxied from the host's [Docker MCP Catalog](
 ```jsonc
 {
   "name": "Agent Sandbox",
-  "image": "neolabhq/sandbox:latest",
-	"features": {
-	  "ghcr.io/devcontainers/features/docker-outside-of-docker:1": {
-		"moby": false
-	  }
-	},
+  "image": "neolabhq/sandbox:devcontainer-dod",
   "mounts": [
     "source=${localEnv:HOME}/.docker/mcp,target=/home/vscode/.docker/mcp,type=bind,consistency=cached",
     "source=sandbox-claude-runtime,target=/home/vscode/.local/share/claude,type=volume",
@@ -507,12 +517,7 @@ For projects that want MCP servers proxied from the host's [Docker MCP Catalog](
 ```jsonc
 {
   "name": "Agent Sandbox",
-  "image": "neolabhq/sandbox:latest",
-  "features": {
-    "ghcr.io/devcontainers/features/docker-outside-of-docker:1": {
-      "moby": false
-    }
-  },
+  "image": "neolabhq/sandbox:devcontainer-dod",
   // Runs on the HOST before the container is created. Points .sandbox-gitcommon
   // at the main repository's .git directory (or this repo's own, when not a worktree).
   "initializeCommand": "bash -c 'ln -sfn \"$(git rev-parse --path-format=absolute --git-common-dir)\" .sandbox-gitcommon'",
@@ -546,6 +551,56 @@ Add the symlink to `.gitignore`. It is created inside the working tree, so `git 
 **Warning.** This configuration only works when the workspace folder **is** a git repository, and — for a worktree — when its main repository is also present on the host. `initializeCommand` runs `git rev-parse`, which fails in a folder that is not a git repository: no symlink is created, the `mounts` source is then missing, and because devcontainer `mounts` entries are emitted as `--mount type=bind`, Docker **hard-errors and the container will not start** — unlike plain `docker run -v`, which silently creates a root-owned empty directory on the host when the source is missing. In a regular, non-worktree repository this is harmless: the symlink points at that repository's own `.git`, and `postStartCommand` does nothing.
 
 
+### Customizable devcontainer setup
+
+Use this setup when you need other [devcontainer features](https://containers.dev/features) or different feature options. This example adds Docker access to `:latest` through the `docker-outside-of-docker` feature:
+
+`.devcontainer/devcontainer.json`:
+
+```jsonc
+{
+  "name": "Agent Sandbox",
+  "image": "neolabhq/sandbox:latest",
+	"features": {
+	  "ghcr.io/devcontainers/features/docker-outside-of-docker:1": {
+		"moby": false
+	  }
+	},
+  "remoteUser": "vscode",
+  "containerEnv": {
+    "CLAUDE_CODE_OAUTH_TOKEN": "${localEnv:CLAUDE_CODE_OAUTH_TOKEN}",
+    "ANTHROPIC_API_KEY": "${localEnv:ANTHROPIC_API_KEY}",
+    "CONTEXT7_API_KEY": "${localEnv:CONTEXT7_API_KEY}"
+  }
+}
+```
+
+**Trade-off.** With `features` in the config, on top of any image, the devcontainer CLI builds a separate `vsc-<project>-<hash>` image for each project. The first start takes longer, and every project adds its own layers on disk.
+
+**Warning.** The CLI writes the resolved `containerEnv` values, including your tokens, into the images it builds. Never push `vsc-*` images to a registry.
+
+### Good to know about `:devcontainer-dod`
+
+**Plain `docker run`.** The Docker socket mount is stored in an image label that only devcontainer tools read. `docker run` ignores the label, so a container started that way gets no Docker socket.
+
+**Linux hosts with a UID other than 1000.** The image turns off the CLI's user ID update, because that update builds an image per project. The container user `vscode` has UID 1000, so if `id -u` prints something else, you can get permission errors in the mounted project. In that case add `"updateRemoteUserUID": true` to your `devcontainer.json`. This brings back one build per project, and each build stores another copy of the home directory.
+
+**Updating.** `devcontainer up` doesn't check for a newer image. Pull it, then recreate the container:
+
+```bash
+docker pull neolabhq/sandbox:devcontainer-dod
+devcontainer up --workspace-folder . --remove-existing-container
+```
+
+**Removing old per-project images.** Images built before you switched stay on disk. List them, then remove the ones you no longer need:
+
+```bash
+docker image ls --filter 'reference=vsc-*'
+docker image rm <image>
+```
+
+Docker refuses to remove an image that a container still uses, even a stopped one. Remove that container first.
+
 ## Using with Orca
 
 You can run this sandbox image as a per-workspace devcontainer in [Orca](https://github.com/stablyai/orca). Each Orca workspace (git worktree) created with the devcontainer recipe gets its own container.
@@ -563,21 +618,26 @@ You can run this sandbox image as a per-workspace devcontainer in [Orca](https:/
 ```jsonc
 {
   "name": "Agent Sandbox (Orca)",
-  "image": "neolabhq/sandbox:latest",
-  "features": {
-    "ghcr.io/devcontainers/features/docker-outside-of-docker:1": {
-      "moby": false
-    }
-  },
+  "image": "neolabhq/sandbox:devcontainer-dod",
   "remoteUser": "vscode",
 
   // The repo is mounted at the same absolute path as on the host, so git paths
   // match on both sides.
   "workspaceMount": "source=${localWorkspaceFolder},target=${localWorkspaceFolder},type=bind",
   "workspaceFolder": "${localWorkspaceFolder}",
+  // Runs on the host: bind mounts fail if the source is missing.
+  "initializeCommand": "mkdir -p ~/.claude/rules ~/.claude/skills ~/.claude/agents ~/.claude/commands ~/.claude/projects && touch ~/.claude/CLAUDE.md",
   // Worktrees live outside the repo, in a folder mounted at the same path.
   "mounts": [
-    "source=${localEnv:ORCA_WORKTREES_DIR},target=${localEnv:ORCA_WORKTREES_DIR},type=bind"
+    "source=${localEnv:ORCA_WORKTREES_DIR},target=${localEnv:ORCA_WORKTREES_DIR},type=bind",
+    "source=sandbox-claude-runtime,target=/home/vscode/.local/share/claude,type=volume",
+    "source=sandbox-claude-plugins,target=/home/vscode/.claude/plugins,type=volume",
+    "source=${localEnv:HOME}/.claude/CLAUDE.md,target=/home/vscode/.claude/CLAUDE.md,type=bind",
+    "source=${localEnv:HOME}/.claude/rules,target=/home/vscode/.claude/rules,type=bind",
+    "source=${localEnv:HOME}/.claude/skills,target=/home/vscode/.claude/skills,type=bind",
+    "source=${localEnv:HOME}/.claude/agents,target=/home/vscode/.claude/agents,type=bind",
+    "source=${localEnv:HOME}/.claude/commands,target=/home/vscode/.claude/commands,type=bind",
+    "source=${localEnv:HOME}/.claude/projects,target=/home/vscode/.claude/projects,type=bind"
   ],
 
   // Publish the Orca server port on the host's loopback interface only.
@@ -637,6 +697,7 @@ Every CI run also publishes SHA-suffixed immutable tags alongside the moving one
 neolabhq/sandbox:base-<sha>
 neolabhq/sandbox:agents-<sha>
 neolabhq/sandbox:latest-<sha>
+neolabhq/sandbox:devcontainer-dod-<sha>
 neolabhq/sandbox:universal-<sha>
 ```
 
@@ -648,7 +709,7 @@ docker buildx imagetools create \
   neolabhq/sandbox:latest-<previous-good-sha>
 ```
 
-This operation is atomic at the registry level and requires no rebuild. The same pattern applies to `:base`, `:agents`, and `:universal`.
+This operation is atomic at the registry level and requires no rebuild. The same pattern applies to `:base`, `:agents`, `:devcontainer-dod`, and `:universal`.
 
 For an upstream Microsoft regression (the floating `base:trixie` tag rebuilt with a bad layer), the `build-base` CI job records the resolved upstream digest as an OCI annotation on `:base`. Emergency-pin `Dockerfile.base` to `mcr.microsoft.com/devcontainers/base:trixie@sha256:<last-good>` recorded there, then revert to the floating tag once upstream stabilizes.
 
