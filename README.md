@@ -627,9 +627,7 @@ You can run this sandbox image as a per-workspace devcontainer in [Orca](https:/
   "workspaceFolder": "${localWorkspaceFolder}",
   // Runs on the host: bind mounts fail if the source is missing.
   "initializeCommand": "mkdir -p ~/.claude/rules ~/.claude/skills ~/.claude/agents ~/.claude/commands ~/.claude/projects && touch ~/.claude/CLAUDE.md",
-  // Worktrees live outside the repo, in a folder mounted at the same path.
   "mounts": [
-    "source=${localEnv:ORCA_WORKTREES_DIR},target=${localEnv:ORCA_WORKTREES_DIR},type=bind",
     "source=sandbox-claude-runtime,target=/home/vscode/.local/share/claude,type=volume",
     "source=sandbox-claude-plugins,target=/home/vscode/.claude/plugins,type=volume",
     "source=${localEnv:HOME}/.claude/CLAUDE.md,target=/home/vscode/.claude/CLAUDE.md,type=bind",
@@ -640,9 +638,14 @@ You can run this sandbox image as a per-workspace devcontainer in [Orca](https:/
     "source=${localEnv:HOME}/.claude/projects,target=/home/vscode/.claude/projects,type=bind"
   ],
 
-  // Publish the Orca server port on the host's loopback interface only.
+  // Mount the worktrees folder (outside the repo) at the same path, and publish
+  // the Orca server port on the host's loopback interface only.
+  // The defaults let the container start outside Orca, where ORCA_* are unset.
+  // -v bind-mounts an absolute path, but treats the default name as a named
+  // volume, so no host folder is needed.
   "runArgs": [
-    "-p", "127.0.0.1:${localEnv:ORCA_SERVE_PORT}:${localEnv:ORCA_SERVE_PORT}"
+    "-v", "${localEnv:ORCA_WORKTREES_DIR:sandbox-orca-worktrees}:${localEnv:ORCA_WORKTREES_DIR:/tmp/orca-worktrees}",
+    "-p", "127.0.0.1:${localEnv:ORCA_SERVE_PORT:0}:${localEnv:ORCA_SERVE_PORT:6768}"
   ],
 
   "containerEnv": {
