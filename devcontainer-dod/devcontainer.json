@@ -1,0 +1,25 @@
+// Build config for the published neolabhq/sandbox:devcontainer-dod image. Built
+// by the build-devcontainer-dod job in .github/workflows/publish.yaml; it is not
+// the config of this repo's own dev container (that is .devcontainer/).
+//
+// `devcontainer build` stores the settings below in the image's
+// `devcontainer.metadata` label, where `devcontainer up` reads them. Everything
+// here therefore applies to every consumer: do not add containerEnv (resolved
+// values are written into the image as ENV), host-specific mounts or
+// project-specific settings.
+{
+  "name": "Agent Sandbox (docker-outside-of-docker)",
+  // CI sets FINAL_IMAGE to the :latest digest it has just published. The default
+  // has no tag (which means :latest) because the CLI cuts a default at the next ":".
+  "image": "${localEnv:FINAL_IMAGE:neolabhq/sandbox}",
+  // Pinned by devcontainer-lock.json.
+  "features": {
+    "ghcr.io/devcontainers/features/docker-outside-of-docker:1": {
+      "moby": false
+    }
+  },
+  "remoteUser": "vscode",
+  // On Linux the CLI otherwise builds a `vsc-*-uid` image for every project, even
+  // when the host UID already matches vscode's.
+  "updateRemoteUserUID": false
+}

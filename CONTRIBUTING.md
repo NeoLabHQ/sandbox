@@ -16,6 +16,26 @@ docker build -f Dockerfile.agents -t neolabhq/sandbox:agents .
 docker build -f Dockerfile -t neolabhq/sandbox:latest .
 ```
 
+`neolabhq/sandbox:devcontainer-dod` is built on top of `:latest` from
+`devcontainer-dod/devcontainer.json` with the
+[devcontainer CLI](https://github.com/devcontainers/cli). Use the version pinned
+as `DEVCONTAINER_CLI_VERSION` in `.github/workflows/publish.yaml`:
+
+```bash
+# 4. Build the devcontainer image (set FINAL_IMAGE to build from another image than :latest)
+devcontainer build --workspace-folder . \
+  --config devcontainer-dod/devcontainer.json \
+  --frozen-lockfile \
+  --image-name neolabhq/sandbox:devcontainer-dod
+
+# Check that `devcontainer up` runs it without building a per-project image
+./devcontainer-dod/check-image.sh neolabhq/sandbox:devcontainer-dod
+```
+
+The feature version is pinned in `devcontainer-dod/devcontainer-lock.json`. To
+move to the newest release of that major version, run
+`devcontainer upgrade --workspace-folder . --config devcontainer-dod/devcontainer.json`.
+
 To pass a custom base image (e.g., a locally-built variant):
 
 ```bash

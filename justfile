@@ -12,7 +12,7 @@ _sandbox-id:
 
   Description:
     Starts the development container using devcontainer CLI and attaches to an
-    interactive zsh shell. First run may take time to build the image.
+    interactive zsh shell. First run may take time to pull the image.
 
   Steps:
     1. Runs `devcontainer up` to start the container
@@ -25,7 +25,7 @@ _sandbox-id:
 sandbox:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "Starting devcontainer... First run can take long time to build the image"
+    echo "Starting devcontainer... First run can take long time to pull the image"
     tmpfile=$(mktemp)
     devcontainer up --workspace-folder . 2>&1 | tee "$tmpfile"
     output=$(cat "$tmpfile")

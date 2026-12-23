@@ -145,3 +145,5 @@ vite.config.ts.timestamp-*
 .specs/reports/*.md
 
 .sandbox-gitcommon
+.specs/scratchpad/*.md
+.specs/analysis/*.md
