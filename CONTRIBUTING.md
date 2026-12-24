@@ -18,8 +18,8 @@ docker build -f Dockerfile -t neolabhq/sandbox:latest .
 
 `neolabhq/sandbox:devcontainer-dod` is built on top of `:latest` from
 `devcontainer-dod/devcontainer.json` with the
-[devcontainer CLI](https://github.com/devcontainers/cli). Use the version pinned
-as `DEVCONTAINER_CLI_VERSION` in `.github/workflows/publish.yaml`:
+[devcontainer CLI](https://github.com/devcontainers/cli). CI uses its latest
+release (`npm install -g @devcontainers/cli@latest`):
 
 ```bash
 # 4. Build the devcontainer image (set FINAL_IMAGE to build from another image than :latest)
@@ -77,7 +77,7 @@ docker buildx build --platform linux/amd64,linux/arm64 \
   --push .
 ```
 
-The CI workflow (`.github/workflows/docker-publish.yml`) runs vulnerability scanning with Trivy before pushing any image. When building locally, you can run a quick scan with:
+The CI workflow (`.github/workflows/publish.yaml`) scans each image with Trivy after publishing it; findings do not block the workflow. When building locally, you can run a quick scan with:
 
 ```bash
 docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \

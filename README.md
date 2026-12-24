@@ -693,9 +693,9 @@ Copy the [.orca/](https://github.com/NeoLabHQ/sandbox/tree/master/.orca) folder 
 
 ---
 
-## Immutable rollback tags
+## Rollback tags
 
-Every CI run also publishes SHA-suffixed immutable tags alongside the moving ones:
+Every successful CI build also publishes a tag suffixed with the commit SHA alongside the moving one:
 
 ```
 neolabhq/sandbox:base-<sha>
@@ -706,7 +706,7 @@ neolabhq/sandbox:universal-<sha>
 neolabhq/sandbox:devops-<sha>
 ```
 
-These tags are never overwritten. If a moving tag regresses — whether from a change in this repo or an upstream Microsoft rebuild flowing through the floating `base:trixie` pin — restore service by re-tagging the last known-good SHA variant back to the moving tag:
+A rebuild of the same commit (the weekly run or a re-run) replaces its `-<sha>` tag once it succeeds, so to undo such a rebuild use the tag of an earlier commit. If a moving tag regresses — whether from a change in this repo or an upstream Microsoft rebuild flowing through the floating `base:trixie` pin — restore service by re-tagging the last known-good SHA variant back to the moving tag:
 
 ```bash
 docker buildx imagetools create \
@@ -715,6 +715,8 @@ docker buildx imagetools create \
 ```
 
 This operation is atomic at the registry level and requires no rebuild. The same pattern applies to `:base`, `:agents`, `:devcontainer-dod`, `:universal`, and `:devops`.
+
+`:devcontainer-dod-candidate` and `:devops-candidate` are CI staging tags: they hold the latest build before its check, which may have failed. Do not use them.
 
 For an upstream Microsoft regression (the floating `base:trixie` tag rebuilt with a bad layer), the `build-base` CI job records the resolved upstream digest as an OCI annotation on `:base`. Emergency-pin `Dockerfile.base` to `mcr.microsoft.com/devcontainers/base:trixie@sha256:<last-good>` recorded there, then revert to the floating tag once upstream stabilizes.
 

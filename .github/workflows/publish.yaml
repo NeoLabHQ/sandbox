@@ -1,62 +1,35 @@
 # yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
 ###############################################################################
-# docker-publish.yml — multi-job CI workflow that builds, scans, and publishes
-# the image chain (base -> agents -> final -> universal, devcontainer-dod ->
-# devops) to ${{ env.IMAGE_NAME }}.
+# publish.yaml — builds, publishes and then scans the image chain under
+# ${{ env.IMAGE_NAME }}.
 #
 # Pipeline shape:
-#   1. build-base    — Dockerfile.base   -> ${{ env.IMAGE_NAME }}:base
-#                      (FROM mcr.microsoft.com/devcontainers/base:trixie is
-#                       floating; the resolved upstream digest is captured as
-#                       an OCI label/annotation for traceability — see Base
-#                       Image rationale in the task spec)
-#   2. build-agents  — Dockerfile.agents -> ${{ env.IMAGE_NAME }}:agents
-#                      (consumes :base@sha256:<digest> from job 1 via build-arg)
-#   3. build-final   — Dockerfile        -> ${{ env.IMAGE_NAME }}:latest
-#                      (consumes :agents@sha256:<digest> from job 2 via
-#                       build-arg)
-#   4. build-universal — Dockerfile.universal
-#                      -> ${{ env.IMAGE_NAME }}:universal
-#                      (consumes :latest@sha256:<digest> from job 3 via
-#                       build-arg; adds Ruby/PHP/.NET/Rust/Zig on top of the
-#                       minimal :latest as the drop-in replacement for
-#                       `devcontainers/universal`)
-#   5. build-devcontainer-dod — devcontainer-dod/devcontainer.json
-#                      -> ${{ env.IMAGE_NAME }}:devcontainer-dod
-#                      (consumes :latest@sha256:<digest> from job 3; built with
-#                       the devcontainer CLI, which bakes in the
-#                       docker-outside-of-docker feature; runs in parallel with
-#                       job 4)
-#   6. build-devops  — Dockerfile.devops -> ${{ env.IMAGE_NAME }}:devops
-#                      (consumes :devcontainer-dod@sha256:<digest> from job 5
-#                       via build-arg; adds k3d/kubectl/helm/promtool/luajit)
+#   build-base → build-agents → build-final ─┬→ build-universal
+#                                            └→ build-devcontainer-dod → build-devops
+#   all build jobs → scan (one run per image)
 #
-# Why sequential? Each layer FROMs the prior one. Job N+1 cannot start until
-# Job N has pushed the digest it must pull from. `needs:` enforces order and
-# `outputs.digest` carries the just-pushed digest forward, so each downstream
-# layer is reproducibly pinned to a specific upstream image content hash even
-# though we publish moving tags too.
+#   Job                     Tag                 Built from
+#   build-base              :base               Dockerfile.base
+#   build-agents            :agents             Dockerfile.agents
+#   build-final             :latest             Dockerfile
+#   build-universal         :universal          Dockerfile.universal
+#   build-devcontainer-dod  :devcontainer-dod   devcontainer-dod/devcontainer.json
+#   build-devops            :devops             Dockerfile.devops
 #
-# Why scan BEFORE push? We never advance the moving tag for an image that has
-# a fixable CRITICAL/HIGH CVE. Each build runs twice: first as a local
-# single-arch OCI tarball that Trivy can scan, then (only if the scan passes)
-# as the real multi-arch push. The SBOM is generated against the locally-loaded
-# scan image and uploaded as a workflow artifact for supply-chain audit.
+# Each layer is built FROM the digest that its parent job pushed, not from the
+# parent's moving tag, so a build cannot pick up a different parent image.
 #
-# Why both moving and SHA-suffixed tags? The moving tag (`:base`, `:agents`,
-# `:latest`, `:universal`, `:devcontainer-dod`, `:devops`) is what humans and
-# devcontainers consume. The immutable `:base-<sha>` / `:agents-<sha>` /
-# `:latest-<sha>` /
-# `:universal-<sha>` / `:devcontainer-dod-<sha>` / `:devops-<sha>` tag is the
-# rollback anchor — if a bad image lands on a moving tag,
-# `docker buildx imagetools create` can re-point it to the last-known-good SHA
-# tag without rebuilding (see the Rollback plan in
-# .specs/tasks/draft/switch-base-image.md Step 5).
+# Each image is built once, for linux/amd64 and linux/arm64, and scanned after it
+# is published. Scan findings do not block the workflow. An image that fails
+# devcontainer-dod/check-image.sh gets no public tag and is not scanned.
 #
-# Rationale, action choices, and design decisions live in:
+# Every image gets a moving tag and a SHA-suffixed rollback tag. A rebuild of the
+# same commit replaces the SHA tag once it succeeds. To roll back, re-point the
+# moving tag without rebuilding:
+#   docker buildx imagetools create -t <image>:<tag> <image>:<tag>-<previous-sha>
+# The `v*` semver tag rules in the jobs are unused: `on:` has no tag trigger.
+# Background on the base image and the rollback plan:
 #   .specs/tasks/draft/switch-base-image.md
-#   (section "Step 5: Modify .github/workflows/docker-publish.yml" and the
-#   "Rollback plan" subsection).
 ###############################################################################
 
 name: Publish
@@ -95,12 +68,12 @@ permissions:
 # only here) means a fork or rename only needs to touch one line.
 env:
   IMAGE_NAME: neolabhq/sandbox
-  # Anchor: https://github.com/devcontainers/cli/releases/tag/v0.93.0
-  DEVCONTAINER_CLI_VERSION: 0.93.0
 
 # Serialize publish runs per-ref to protect the moving tag from race conditions.
 # cancel-in-progress: false ensures an in-flight publish completes before the
 # next one starts (we never want to interrupt a half-published image chain).
+# The fixed `-candidate` tags rely on this too: both triggers run on `master`, so
+# no two runs can overwrite each other's candidate.
 concurrency:
   group: docker-publish-${{ github.ref }}
   cancel-in-progress: false
@@ -108,48 +81,25 @@ concurrency:
 ###############################################################################
 # Jobs
 #
-# `lint` is a hard gate: every build-* job declares `needs: [lint, ...]` so a
-# hadolint failure short-circuits the entire pipeline before any image is built.
+# Hadolint runs in a separate workflow (lint.yaml).
 #
-# Build jobs are structured identically (build-devcontainer-dod runs the
-# devcontainer CLI in steps 5 and 9; it and build-devops check the image
-# between 8 and 9):
-#   1. Checkout
-#   2. Set up QEMU + buildx (multi-arch)
-#   3. Login to GHCR (using GITHUB_TOKEN — no DockerHub credentials required)
-#   4. docker/metadata-action — produce both moving and SHA-suffixed tags
-#   5. Build locally as a single-arch OCI tarball (load: true) so Trivy can
-#      scan the exact image bits that are about to be pushed
-#   6. Trivy scan with severity=CRITICAL,HIGH, exit-code=1, ignore-unfixed=true.
-#      Job fails here if a fixable CVE is found.
-#   7. Upload SARIF to the Security tab.
-#   8. Generate an SPDX SBOM (anchore/sbom-action).
-#   9. Build multi-arch (linux/amd64,linux/arm64) and push to GHCR. Captures
-#      the resulting digest as a job output so the next layer can pin to it.
+# build-base, build-agents, build-final and build-universal push all their tags
+# with one multi-arch build. build-devcontainer-dod and build-devops push only a
+# `-candidate` tag, check that image with devcontainer-dod/check-image.sh, and
+# then point all the public tags, the SHA tag included, at the same digest.
 #
-# Caching. Step 5 sets `no-cache: true`, so every upstream dependency
-# (claude.ai/install.sh, marketplace clones, apt, mise, brew, nix) is
-# re-resolved — that is what makes the weekly cron publish a genuinely new
-# image rather than a byte-identical one. Step 9 deliberately omits it: both
-# steps run against the same `docker-container` builder created by
-# docker/setup-buildx-action, whose BuildKit state lives in a volume for the
-# job's lifetime, so step 9 reuses the amd64 layers step 5 just built. The
-# published amd64 bits are therefore the exact bits Trivy scanned, and the
-# amd64 work is done once instead of twice. Nothing survives the job: the
-# runner is ephemeral and no cache backend is configured. Do NOT add
+# Caching. There is none between runs: each job builds once on a fresh runner and
+# no cache backend is configured, so every upstream dependency (installers,
+# marketplace clones, apt, mise, brew, nix) is re-resolved. Do NOT add
 # `cache-from: type=gha` / `cache-to: type=gha` — that would let a scheduled
 # rebuild on an unchanged commit republish a stale image.
 #
-# Action versions are pinned to MAJOR per
-# /workspaces/sandbox/.claude/rules/research-version-claims.md — MAJOR pins
-# absorb maintainer-issued minor security fixes without code churn while still
-# rejecting breaking changes. (anchore/sbom-action stays on v0 because that is
-# the current published major.)
-# aquasecurity/trivy-action does NOT publish numeric major tags (no @v0/@v1);
-# it is therefore pinned to the specific release v0.36.0:
-#   https://github.com/aquasecurity/trivy-action/releases/tag/v0.36.0
-# Do NOT switch to SHA pins without anchoring the SHA to an upstream
-# release-notes URL per the rule.
+# Action versions are pinned to MAJOR, so maintainer-issued minor fixes arrive
+# without code churn and breaking changes do not. anchore/sbom-action stays on v0,
+# its current major. aquasecurity/trivy-action publishes no major tags, so it is
+# pinned to a release (see the scan job). Do NOT switch to SHA pins without
+# anchoring the SHA to an upstream release-notes URL
+# (.claude/rules/research-version-claims.md).
 ###############################################################################
 jobs:
 
@@ -166,7 +116,8 @@ jobs:
   # consumer of `:base` can audit which upstream rebuild it was built against
   # even after the floating `:trixie` tag has moved on.
   #
-  # Output `digest` is consumed by build-agents to pin its BASE_IMAGE build-arg.
+  # Output `digest` is consumed by build-agents to pin its BASE_IMAGE build-arg,
+  # and by scan.
   # ───────────────────────────────────────────────────────────────────────────
   build-base:
     name: Build & publish :base
@@ -205,7 +156,7 @@ jobs:
           echo "digest=${digest}" >> "$GITHUB_OUTPUT"
           echo "Upstream digest: ${digest}"
 
-      # Generate BOTH a moving tag (`:base`) and an immutable SHA-suffixed tag
+      # Generate BOTH a moving tag (`:base`) and a SHA-suffixed rollback tag
       # (`:base-<sha>`) so the rollback strategy works (see Rollback plan in
       # the task spec). On version tag pushes (v*), also emit semver tags.
       # The upstream Microsoft base digest is added to `labels:` so it lands
@@ -228,63 +179,6 @@ jobs:
             org.opencontainers.image.base.name=mcr.microsoft.com/devcontainers/base:trixie
             org.opencontainers.image.base.digest=${{ steps.upstream.outputs.digest }}
 
-      # Phase 1: build locally as a single-arch (amd64) OCI image and load it
-      # into the Docker daemon so Trivy can scan the exact bits that will be
-      # published. We intentionally do NOT push here — the push happens only
-      # after the scan succeeds.
-      - name: Build for scan (amd64, no push)
-        id: build-scan
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./Dockerfile.base
-          platforms: linux/amd64
-          load: true
-          push: false
-          tags: ${{ env.IMAGE_NAME }}:base-scan-${{ github.sha }}
-          # Force every upstream dependency to be re-resolved
-          no-cache: true
-
-      # Phase 2: scan the image we just loaded. Fails the job on any fixable
-      # CRITICAL/HIGH CVE (ignore-unfixed: true). SARIF output is uploaded to
-      # the repo Security tab in the next step.
-      # trivy-action pinned to v0.36.0 (upstream does not publish major-only tags).
-      # Anchor: https://github.com/aquasecurity/trivy-action/releases/tag/v0.36.0
-      - name: Trivy vulnerability scan
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          image-ref: ${{ env.IMAGE_NAME }}:base-scan-${{ github.sha }}
-          format: sarif
-          output: trivy-base.sarif
-          severity: CRITICAL,HIGH
-          exit-code: '0' # Ignore vulnarabilities for initial versions
-          ignore-unfixed: true
-          vuln-type: os,library
-
-      # Even on failure of the previous step we still upload the SARIF so the
-      # Security tab shows what was found — `if: always()` is intentional.
-      - name: Upload Trivy SARIF to Security tab
-        if: always()
-        uses: github/codeql-action/upload-sarif@v4
-        with:
-          sarif_file: trivy-base.sarif
-          category: trivy-base
-
-      # SBOM is generated against the locally-loaded scan image; the resulting
-      # SPDX JSON file is attached as a workflow artifact for supply-chain audit.
-      - name: Generate SBOM (SPDX)
-        uses: anchore/sbom-action@v0
-        with:
-          image: ${{ env.IMAGE_NAME }}:base-scan-${{ github.sha }}
-          format: spdx-json
-          output-file: sbom-base.spdx.json
-          upload-artifact: true
-          upload-artifact-retention: 30
-
-      # Phase 3: multi-arch build + push. Only runs if every previous step
-      # (including the Trivy gate) succeeded. The push step's `digest` output
-      # is exported as a job output for build-agents to consume.
-      # Build reuses the amd64 layers the scan step just wrote to the job's builder cache
       - name: Build & push multi-arch
         id: push
         uses: docker/build-push-action@v6
@@ -358,52 +252,7 @@ jobs:
             org.opencontainers.image.description=NeoLabHQ sandbox agents layer (Claude/OpenCode/Gemini/Codex/pi + LSPs + codemap + docker-mcp)
 
       # Pin BASE_IMAGE to :base@sha256:<digest> so this build references the
-      # exact bits we just scanned and pushed in build-base — no race with the
-      # floating :base tag.
-      - name: Build for scan (amd64, no push)
-        id: build-scan
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./Dockerfile.agents
-          platforms: linux/amd64
-          load: true
-          push: false
-          build-args: |
-            BASE_IMAGE=${{ env.IMAGE_NAME }}:base@${{ needs.build-base.outputs.digest }}
-          tags: ${{ env.IMAGE_NAME }}:agents-scan-${{ github.sha }}
-          # Force every upstream dependency to be re-resolved
-          no-cache: true
-
-      # trivy-action pinned to v0.36.0; see anchor in build-base job.
-      - name: Trivy vulnerability scan
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          image-ref: ${{ env.IMAGE_NAME }}:agents-scan-${{ github.sha }}
-          format: sarif
-          output: trivy-agents.sarif
-          severity: CRITICAL,HIGH
-          exit-code: '0' # Ignore vulnarabilities for initial versions
-          ignore-unfixed: true
-          vuln-type: os,library
-
-      - name: Upload Trivy SARIF to Security tab
-        if: always()
-        uses: github/codeql-action/upload-sarif@v4
-        with:
-          sarif_file: trivy-agents.sarif
-          category: trivy-agents
-
-      - name: Generate SBOM (SPDX)
-        uses: anchore/sbom-action@v0
-        with:
-          image: ${{ env.IMAGE_NAME }}:agents-scan-${{ github.sha }}
-          format: spdx-json
-          output-file: sbom-agents.spdx.json
-          upload-artifact: true
-          upload-artifact-retention: 30
-
-      # Build reuses the amd64 layers the scan step just wrote to the job's builder cache
+      # exact bits that build-base pushed — no race with the floating :base tag.
       - name: Build & push multi-arch
         id: push
         uses: docker/build-push-action@v6
@@ -462,7 +311,7 @@ jobs:
           username: ${{ vars.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      # The final layer publishes :latest (moving) + :latest-<sha> (immutable)
+      # The final layer publishes :latest (moving) + :latest-<sha> (rollback)
       # + full semver tags on v* pushes (so consumers can pin to a major,
       # minor, or exact version released through GitHub release tags).
       - name: Extract Docker metadata
@@ -482,50 +331,6 @@ jobs:
             org.opencontainers.image.title=neolabhq-sandbox
             org.opencontainers.image.description=NeoLabHQ sandbox final layer (devcontainer scripts + Claude bootstrap + entrypoint autodetection)
 
-      - name: Build for scan (amd64, no push)
-        id: build-scan
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./Dockerfile
-          platforms: linux/amd64
-          load: true
-          push: false
-          build-args: |
-            AGENTS_IMAGE=${{ env.IMAGE_NAME }}:agents@${{ needs.build-agents.outputs.digest }}
-          tags: ${{ env.IMAGE_NAME }}:latest-scan-${{ github.sha }}
-          # Force every upstream dependency to be re-resolved
-          no-cache: true
-
-      # trivy-action pinned to v0.36.0; see anchor in build-base job.
-      - name: Trivy vulnerability scan
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          image-ref: ${{ env.IMAGE_NAME }}:latest-scan-${{ github.sha }}
-          format: sarif
-          output: trivy-final.sarif
-          severity: CRITICAL,HIGH
-          exit-code: '0' # Ignore vulnarabilities for initial versions
-          ignore-unfixed: true
-          vuln-type: os,library
-
-      - name: Upload Trivy SARIF to Security tab
-        if: always()
-        uses: github/codeql-action/upload-sarif@v4
-        with:
-          sarif_file: trivy-final.sarif
-          category: trivy-final
-
-      - name: Generate SBOM (SPDX)
-        uses: anchore/sbom-action@v0
-        with:
-          image: ${{ env.IMAGE_NAME }}:latest-scan-${{ github.sha }}
-          format: spdx-json
-          output-file: sbom-final.spdx.json
-          upload-artifact: true
-          upload-artifact-retention: 30
-
-      # Build reuses the amd64 layers the scan step just wrote to the job's builder cache
       - name: Build & push multi-arch
         id: push
         uses: docker/build-push-action@v6
@@ -566,13 +371,15 @@ jobs:
   #
   # `:universal` is the opt-in drop-in replacement for the legacy
   # `devcontainers/universal` image — adds Ruby/PHP/.NET/Rust/Zig on top of
-  # the minimal :latest. Same build/scan/push shape as the other jobs.
+  # the minimal :latest.
   # ───────────────────────────────────────────────────────────────────────────
   build-universal:
     name: Build & publish :universal
     runs-on: ubuntu-latest
     needs: build-final
     environment: Production
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -605,50 +412,6 @@ jobs:
             org.opencontainers.image.title=neolabhq-sandbox-universal
             org.opencontainers.image.description=NeoLabHQ sandbox universal layer (:latest + Ruby/Rust/Zig via mise + PHP via apt + .NET via Microsoft apt repo)
 
-      - name: Build for scan (amd64, no push)
-        id: build-scan
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./Dockerfile.universal
-          platforms: linux/amd64
-          load: true
-          push: false
-          build-args: |
-            FINAL_IMAGE=${{ env.IMAGE_NAME }}:latest@${{ needs.build-final.outputs.digest }}
-          tags: ${{ env.IMAGE_NAME }}:universal-scan-${{ github.sha }}
-          # Force every upstream dependency to be re-resolved
-          no-cache: true
-
-      # trivy-action pinned to v0.36.0; see anchor in build-base job.
-      - name: Trivy vulnerability scan
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          image-ref: ${{ env.IMAGE_NAME }}:universal-scan-${{ github.sha }}
-          format: sarif
-          output: trivy-universal.sarif
-          severity: CRITICAL,HIGH
-          exit-code: '0' # Ignore vulnarabilities for initial versions
-          ignore-unfixed: true
-          vuln-type: os,library
-
-      - name: Upload Trivy SARIF to Security tab
-        if: always()
-        uses: github/codeql-action/upload-sarif@v4
-        with:
-          sarif_file: trivy-universal.sarif
-          category: trivy-universal
-
-      - name: Generate SBOM (SPDX)
-        uses: anchore/sbom-action@v0
-        with:
-          image: ${{ env.IMAGE_NAME }}:universal-scan-${{ github.sha }}
-          format: spdx-json
-          output-file: sbom-universal.spdx.json
-          upload-artifact: true
-          upload-artifact-retention: 30
-
-      # Build reuses the amd64 layers the scan step just wrote to the job's builder cache
       - name: Build & push multi-arch
         id: push
         uses: docker/build-push-action@v6
@@ -690,11 +453,11 @@ jobs:
   # `:devcontainer-dod` is :latest plus the docker-outside-of-docker feature.
   # `devcontainer up` runs it as-is, without building an image per project.
   #
-  # Same build/scan/push shape as the other jobs, but with `devcontainer build`
-  # instead of docker/build-push-action, because only the CLI installs features
-  # and writes their mounts and entrypoint to the `devcontainer.metadata` label.
+  # Built with `devcontainer build` instead of docker/build-push-action, because
+  # only the CLI installs features and writes their mounts and entrypoint to the
+  # `devcontainer.metadata` label.
   # The CLI has no --sbom, --provenance or --metadata-file option, so:
-  #   - the SBOM is only a workflow artifact, not also a registry attestation
+  #   - there is no SBOM registry attestation, only the artifact from scan
   #   - provenance is buildx's default (mode=min) instead of mode=max
   #   - the pushed digest is read back from the registry
   # ───────────────────────────────────────────────────────────────────────────
@@ -704,7 +467,7 @@ jobs:
     needs: build-final
     environment: Production
     outputs:
-      digest: ${{ steps.push.outputs.digest }}
+      digest: ${{ steps.promote.outputs.digest }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -723,7 +486,12 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Install devcontainer CLI
-        run: npm install -g "@devcontainers/cli@${DEVCONTAINER_CLI_VERSION}"
+        id: cli
+        run: |
+          set -euo pipefail
+          npm install -g @devcontainers/cli@latest
+          version=$(devcontainer --version)
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
 
       - name: Extract Docker metadata
         id: meta
@@ -741,69 +509,21 @@ jobs:
             org.opencontainers.image.title=neolabhq-sandbox-devcontainer-dod
             org.opencontainers.image.description=NeoLabHQ sandbox devcontainer layer (:latest + docker-outside-of-docker feature)
 
-      # Without --push the CLI loads the image into the Docker daemon, where the
-      # scan and the check below find it. --no-cache forces every upstream
-      # dependency to be re-resolved.
-      - name: Build for scan (amd64, no push)
-        env:
-          FINAL_IMAGE: ${{ env.IMAGE_NAME }}:latest@${{ needs.build-final.outputs.digest }}
-        run: |
-          devcontainer build \
-            --workspace-folder . \
-            --config devcontainer-dod/devcontainer.json \
-            --frozen-lockfile \
-            --no-cache \
-            --platform linux/amd64 \
-            --image-name "${IMAGE_NAME}:devcontainer-dod-scan-${GITHUB_SHA}"
-
-      # trivy-action pinned to v0.36.0; see anchor in build-base job.
-      - name: Trivy vulnerability scan
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          image-ref: ${{ env.IMAGE_NAME }}:devcontainer-dod-scan-${{ github.sha }}
-          format: sarif
-          output: trivy-devcontainer-dod.sarif
-          severity: CRITICAL,HIGH
-          exit-code: '0' # Ignore vulnarabilities for initial versions
-          ignore-unfixed: true
-          vuln-type: os,library
-
-      - name: Upload Trivy SARIF to Security tab
-        if: always()
-        uses: github/codeql-action/upload-sarif@v4
-        with:
-          sarif_file: trivy-devcontainer-dod.sarif
-          category: trivy-devcontainer-dod
-
-      - name: Generate SBOM (SPDX)
-        uses: anchore/sbom-action@v0
-        with:
-          image: ${{ env.IMAGE_NAME }}:devcontainer-dod-scan-${{ github.sha }}
-          format: spdx-json
-          output-file: sbom-devcontainer-dod.spdx.json
-          upload-artifact: true
-          upload-artifact-retention: 30
-
-      # Last gate before any tag moves. Runs the scan image with a config that only
-      # sets `image`, so everything else has to come from the image's label.
-      - name: Check that devcontainer up runs the image as-is
-        run: ./devcontainer-dod/check-image.sh "${IMAGE_NAME}:devcontainer-dod-scan-${GITHUB_SHA}"
-
-      # Build reuses the amd64 layers the scan step just wrote to the job's builder cache.
       # With several platforms the CLI cannot read the base image's config from the
       # registry and pulls the amd64 base into the Docker daemon instead; the
       # "Error fetching image details" line in the log is expected.
+      # The build pushes only the candidate tag, which each run overwrites. From
+      # here on the image is addressed by digest.
       - name: Build & push multi-arch
         id: push
         env:
           FINAL_IMAGE: ${{ env.IMAGE_NAME }}:latest@${{ needs.build-final.outputs.digest }}
-          TAGS: ${{ steps.meta.outputs.tags }}
+          CANDIDATE: ${{ env.IMAGE_NAME }}:devcontainer-dod-candidate
           LABELS: ${{ steps.meta.outputs.labels }}
         run: |
           set -euo pipefail
-          tags_and_labels=()
-          while IFS= read -r tag; do tags_and_labels+=(--image-name "$tag"); done <<< "$TAGS"
-          while IFS= read -r label; do tags_and_labels+=(--label "$label"); done <<< "$LABELS"
+          label_args=()
+          while IFS= read -r label; do label_args+=(--label "$label"); done <<< "$LABELS"
 
           devcontainer build \
             --workspace-folder . \
@@ -811,12 +531,36 @@ jobs:
             --frozen-lockfile \
             --platform linux/amd64,linux/arm64 \
             --push \
-            "${tags_and_labels[@]}"
+            --image-name "$CANDIDATE" \
+            "${label_args[@]}"
 
-          # Every tag points at the same push, so the first one is enough.
-          digest=$(docker buildx imagetools inspect "${TAGS%%$'\n'*}" \
+          digest=$(docker buildx imagetools inspect "$CANDIDATE" \
             --format '{{json .Manifest.Digest}}' | tr -d '"')
           echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+
+      # Last gate before any public tag moves. The check runs the pushed amd64 image
+      # with a config that only sets `image`, so everything else has to come from
+      # the image's label.
+      - name: Check that devcontainer up runs the image as-is
+        env:
+          IMAGE_REF: ${{ env.IMAGE_NAME }}@${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker pull --platform linux/amd64 "$IMAGE_REF"
+          ./devcontainer-dod/check-image.sh "$IMAGE_REF"
+
+      # The job's digest output is set here, not by the build: GitHub keeps the
+      # outputs of a failed job, and scan must skip an image that failed the check.
+      # It is written first, so a partly failed promotion is still scanned.
+      - name: Point the public tags at the checked image
+        id: promote
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+          ./.github/scripts/promote-image-tags.sh "${IMAGE_NAME}@${DIGEST}"
 
       - name: Summary
         run: |
@@ -824,7 +568,7 @@ jobs:
             echo "### :devcontainer-dod published"
             echo ""
             echo "- Built FROM: \`${{ env.IMAGE_NAME }}:latest@${{ needs.build-final.outputs.digest }}\`"
-            echo "- Built with: \`@devcontainers/cli@${{ env.DEVCONTAINER_CLI_VERSION }}\`"
+            echo "- Built with: \`@devcontainers/cli@${{ steps.cli.outputs.version }}\`"
             echo "- Digest: \`${{ steps.push.outputs.digest }}\`"
             echo "- Tags:"
             echo '```'
@@ -843,14 +587,15 @@ jobs:
   # :devops (moving) plus :devops-<sha> for rollback.
   #
   # `:devops` adds Kubernetes and monitoring-config tools. It builds on the
-  # Docker-enabled variant because k3d needs a Docker daemon. Same
-  # build/scan/push shape as the other jobs.
+  # Docker-enabled variant because k3d needs a Docker daemon.
   # ───────────────────────────────────────────────────────────────────────────
   build-devops:
     name: Build & publish :devops
     runs-on: ubuntu-latest
     needs: build-devcontainer-dod
     environment: Production
+    outputs:
+      digest: ${{ steps.promote.outputs.digest }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -868,7 +613,12 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Install devcontainer CLI
-        run: npm install -g "@devcontainers/cli@${DEVCONTAINER_CLI_VERSION}"
+        id: cli
+        run: |
+          set -euo pipefail
+          npm install -g @devcontainers/cli@latest
+          version=$(devcontainer --version)
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
 
       - name: Extract Docker metadata
         id: meta
@@ -886,55 +636,8 @@ jobs:
             org.opencontainers.image.title=neolabhq-sandbox-devops
             org.opencontainers.image.description=NeoLabHQ sandbox devops layer (:devcontainer-dod + k3d, kubectl, helm, promtool and luajit via Homebrew)
 
-      - name: Build for scan (amd64, no push)
-        id: build-scan
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./Dockerfile.devops
-          platforms: linux/amd64
-          load: true
-          push: false
-          build-args: |
-            DEVCONTAINER_DOD_IMAGE=${{ env.IMAGE_NAME }}:devcontainer-dod@${{ needs.build-devcontainer-dod.outputs.digest }}
-          tags: ${{ env.IMAGE_NAME }}:devops-scan-${{ github.sha }}
-          # Force every upstream dependency to be re-resolved
-          no-cache: true
-
-      # trivy-action pinned to v0.36.0; see anchor in build-base job.
-      - name: Trivy vulnerability scan
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          image-ref: ${{ env.IMAGE_NAME }}:devops-scan-${{ github.sha }}
-          format: sarif
-          output: trivy-devops.sarif
-          severity: CRITICAL,HIGH
-          exit-code: '0' # Ignore vulnarabilities for initial versions
-          ignore-unfixed: true
-          vuln-type: os,library
-
-      - name: Upload Trivy SARIF to Security tab
-        if: always()
-        uses: github/codeql-action/upload-sarif@v4
-        with:
-          sarif_file: trivy-devops.sarif
-          category: trivy-devops
-
-      - name: Generate SBOM (SPDX)
-        uses: anchore/sbom-action@v0
-        with:
-          image: ${{ env.IMAGE_NAME }}:devops-scan-${{ github.sha }}
-          format: spdx-json
-          output-file: sbom-devops.spdx.json
-          upload-artifact: true
-          upload-artifact-retention: 30
-
-      # Last gate before any tag moves: the image must still carry the parent's
-      # `devcontainer.metadata` label and run without a per-project build.
-      - name: Check that devcontainer up runs the image as-is
-        run: ./devcontainer-dod/check-image.sh "${IMAGE_NAME}:devops-scan-${GITHUB_SHA}"
-
-      # Build reuses the amd64 layers the scan step just wrote to the job's builder cache
+      # The build pushes only the candidate tag, which each run overwrites. From
+      # here on the image is addressed by digest.
       - name: Build & push multi-arch
         id: push
         uses: docker/build-push-action@v6
@@ -947,8 +650,32 @@ jobs:
           sbom: true
           build-args: |
             DEVCONTAINER_DOD_IMAGE=${{ env.IMAGE_NAME }}:devcontainer-dod@${{ needs.build-devcontainer-dod.outputs.digest }}
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: ${{ env.IMAGE_NAME }}:devops-candidate
           labels: ${{ steps.meta.outputs.labels }}
+
+      # Last gate before any public tag moves. The check runs the pushed amd64 image
+      # with a config that only sets `image`, so everything else has to come from
+      # the image's label.
+      - name: Check that devcontainer up runs the image as-is
+        env:
+          IMAGE_REF: ${{ env.IMAGE_NAME }}@${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker pull --platform linux/amd64 "$IMAGE_REF"
+          ./devcontainer-dod/check-image.sh "$IMAGE_REF"
+
+      # The job's digest output is set here, not by the build: GitHub keeps the
+      # outputs of a failed job, and scan must skip an image that failed the check.
+      # It is written first, so a partly failed promotion is still scanned.
+      - name: Point the public tags at the checked image
+        id: promote
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+          ./.github/scripts/promote-image-tags.sh "${IMAGE_NAME}@${DIGEST}"
 
       - name: Summary
         run: |
@@ -956,6 +683,7 @@ jobs:
             echo "### :devops published"
             echo ""
             echo "- Built FROM: \`${{ env.IMAGE_NAME }}:devcontainer-dod@${{ needs.build-devcontainer-dod.outputs.digest }}\`"
+            echo "- Checked with: \`@devcontainers/cli@${{ steps.cli.outputs.version }}\`"
             echo "- Digest: \`${{ steps.push.outputs.digest }}\`"
             echo "- Tags:"
             echo '```'
@@ -965,3 +693,97 @@ jobs:
             echo "Rollback: re-point :devops to a previous SHA-anchored tag with"
             echo '`docker buildx imagetools create -t ${{ env.IMAGE_NAME }}:devops ${{ env.IMAGE_NAME }}:devops-<previous-sha>`'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # scan
+  #
+  # One run per published image, by the digest its build job pushed: Trivy report
+  # to the Security tab and SPDX SBOM as a workflow artifact. Both read the
+  # linux/amd64 image from the registry.
+  #
+  # It runs even when a build failed, so the images that were published still get
+  # scanned. A build job has no digest output if it was skipped, or failed before
+  # releasing an image (a failed check included); its run skips every scan step.
+  # ───────────────────────────────────────────────────────────────────────────
+  scan:
+    name: Scan :${{ matrix.image }}
+    runs-on: ubuntu-latest
+    needs:
+      - build-base
+      - build-agents
+      - build-final
+      - build-universal
+      - build-devcontainer-dod
+      - build-devops
+    if: ${{ !cancelled() }}
+    environment: Production
+    strategy:
+      fail-fast: false
+      matrix:
+        # `report` names the SARIF category and the files; :latest uses `final`.
+        include:
+          - { image: base, job: build-base, report: base }
+          - { image: agents, job: build-agents, report: agents }
+          - { image: latest, job: build-final, report: final }
+          - { image: universal, job: build-universal, report: universal }
+          - { image: devcontainer-dod, job: build-devcontainer-dod, report: devcontainer-dod }
+          - { image: devops, job: build-devops, report: devops }
+    env:
+      DIGEST: ${{ needs[matrix.job].outputs.digest }}
+    steps:
+      - name: Nothing to scan
+        if: env.DIGEST == ''
+        run: echo "\`:${{ matrix.image }}\` was not scanned, because \`${{ matrix.job }}\` failed or was skipped." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Checkout
+        if: env.DIGEST != ''
+        uses: actions/checkout@v4
+
+      - name: Login to GHCR
+        if: env.DIGEST != ''
+        uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # trivy-action does not publish major-only tags.
+      # Anchor: https://github.com/aquasecurity/trivy-action/releases/tag/v0.36.0
+      - name: Trivy vulnerability scan
+        if: env.DIGEST != ''
+        uses: aquasecurity/trivy-action@v0.36.0
+        env:
+          # Read from the registry, so the image is never unpacked into Docker.
+          TRIVY_IMAGE_SRC: remote
+          TRIVY_PLATFORM: linux/amd64
+        with:
+          image-ref: ${{ env.IMAGE_NAME }}@${{ env.DIGEST }}
+          format: sarif
+          output: trivy-${{ matrix.report }}.sarif
+          severity: CRITICAL,HIGH
+          exit-code: '0' # Ignore vulnarabilities for initial versions
+          ignore-unfixed: true
+          vuln-type: os,library
+          # The default (5m) is short for downloading and analyzing multi-GB images.
+          timeout: 30m
+
+      - name: Upload Trivy SARIF to Security tab
+        # A failed scan writes no report.
+        if: always() && hashFiles(format('trivy-{0}.sarif', matrix.report)) != ''
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy-${{ matrix.report }}.sarif
+          category: trivy-${{ matrix.report }}
+
+      - name: Generate SBOM (SPDX)
+        if: ${{ !cancelled() && env.DIGEST != '' }}
+        uses: anchore/sbom-action@v0
+        env:
+          SYFT_PLATFORM: linux/amd64
+        with:
+          image: registry:${{ env.IMAGE_NAME }}@${{ env.DIGEST }}
+          format: spdx-json
+          output-file: sbom-${{ matrix.report }}.spdx.json
+          # Without it the artifact is named after the image reference.
+          artifact-name: sbom-${{ matrix.report }}.spdx.json
+          upload-artifact: true
+          upload-artifact-retention: 30

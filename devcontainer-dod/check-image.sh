@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Checks that `devcontainer up` runs a locally available :devcontainer-dod image,
-# or one built FROM it, as-is. CI runs it before pushing;
+# or one built FROM it, as-is. CI runs it before moving the public tags;
 # needs docker, jq and the devcontainer CLI.
 #
 # Usage: devcontainer-dod/check-image.sh <image>
