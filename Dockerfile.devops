@@ -1,0 +1,57 @@
+# syntax=docker/dockerfile:1.7
+###############################################################################
+# Dockerfile.devops — optional DevOps layer of the NeoLabHQ sandbox chain.
+#
+# Chain: base -> agents -> final -> devcontainer-dod -> devops.
+#   - Dockerfile.base                    -> neolabhq/sandbox:base
+#   - Dockerfile.agents                  -> neolabhq/sandbox:agents
+#   - Dockerfile                         -> neolabhq/sandbox:latest
+#   - devcontainer-dod/devcontainer.json -> neolabhq/sandbox:devcontainer-dod
+#   - Dockerfile.devops                  -> neolabhq/sandbox:devops  (this file)
+#
+# Purpose: extends :devcontainer-dod with Kubernetes and monitoring-config
+# tooling. It builds on the Docker-enabled variant because k3d creates its
+# clusters through the Docker daemon.
+#
+# Added with Homebrew:
+#   - k3d, kubectl, helm
+#   - promtool — ships in the prometheus formula; the server is deleted
+#   - luajit
+#
+# What is NOT overridden (inherited from the parent image):
+#   - ENTRYPOINT, CMD, WORKDIR
+#   - the `devcontainer.metadata` label, which gives devcontainer tools the
+#     Docker socket mount
+###############################################################################
+
+ARG DEVCONTAINER_DOD_IMAGE=neolabhq/sandbox:devcontainer-dod
+FROM ${DEVCONTAINER_DOD_IMAGE}
+
+# SHELL is set again so that pipefail does not depend on the parent image
+# (hadolint DL4006).
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+###############################################################################
+# OCI image annotations.
+###############################################################################
+LABEL org.opencontainers.image.source="https://github.com/NeoLabHQ/sandbox"
+LABEL org.opencontainers.image.description="NeoLabHQ sandbox devops: :devcontainer-dod plus k3d, kubectl, helm, promtool and luajit"
+LABEL org.opencontainers.image.licenses="MIT"
+
+# Homebrew refuses to run as root.
+USER vscode
+
+# promtool comes with prometheus. luajit is Lua 5.1, the dialect of Argo CD's
+# health checks.
+#
+# The prometheus server, the script that launches it and the Homebrew cache are
+# deleted in this same layer; a later RUN would not make the image any smaller.
+RUN brew install -y k3d kubectl helm prometheus luajit \
+       && rm -f "$(brew --prefix)"/bin/prometheus{,_brew_services} \
+       "$(brew --prefix prometheus)"/bin/prometheus{,_brew_services} \
+       && rm -rf "$(brew --cache)" \
+       && k3d version \
+       && kubectl version --client \
+       && helm version \
+       && promtool --version \
+       && luajit -v
