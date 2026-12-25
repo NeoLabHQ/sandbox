@@ -182,8 +182,16 @@ RUN curl -fsSL https://opencode.ai/install | bash \
 # as shims under /usr/local/share/mise/shims (which is on the inherited PATH).
 # Without reshim, the binaries exist under the mise data dir but the shim
 # directory does not see them and non-interactive shells cannot resolve them.
+#
+# QEMU_CPU works around npm crashing with "Illegal instruction" (exit 132) when
+# CI builds linux/arm64 under QEMU. Since 26.14.0 Node is linked as a PIE, and on
+# some x86 hosts QEMU's pointer-authentication emulation then rejects valid
+# return addresses. Only QEMU reads the variable: native builds ignore it, and
+# `export` keeps it out of the image ENV. Remove it once arm64 is built natively.
+# Diagnosis: https://github.com/hiero-ledger/hiero-mirror-node/issues/14873
 ###############################################################################
-RUN npm install -g \
+RUN export QEMU_CPU=max,pauth=off \
+    && npm install -g \
     @google/gemini-cli \
     @openai/codex \
     typescript-language-server \
