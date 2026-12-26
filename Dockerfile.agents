@@ -279,9 +279,11 @@ RUN /usr/local/share/mise/shims/go install golang.org/x/tools/gopls@latest
 # newest published release at build time, matching this layer's convention of
 # resolving upstream versions at build time (see the AI-agents section above)
 # and the version-claims rule. Every docker/mcp-gateway release is flagged
-# `prerelease=true`, so GitHub's /releases/latest endpoint 404s — the newest
-# release has to be read off the paginated /releases list instead. Pass an
-# explicit tag to pin or to roll back without editing this file:
+# `prerelease=true`, so /releases/latest does not resolve to a release; the
+# newest vX.Y.Z tag is read with `git ls-remote` instead. Do NOT switch this to
+# api.github.com: its anonymous quota (60 requests/hour) is counted per IP, and
+# GitHub-hosted runners share IPs, so the build fails at random with a 403. Pass
+# an explicit tag to pin or to roll back without editing this file:
 #
 #     docker build -f Dockerfile.agents \
 #       --build-arg DOCKER_MCP_VERSION=v0.43.3 -t neolabhq/sandbox:agents .
@@ -308,10 +310,10 @@ ARG TARGETARCH
 RUN set -eux; \
     tag="${DOCKER_MCP_VERSION}"; \
     if [ "${tag}" = "latest" ]; then \
-    tag="$(curl -fsSL "https://api.github.com/repos/docker/mcp-gateway/releases?per_page=1" \
-    | jq -er '.[0].tag_name')"; \
+    tag="$(git ls-remote --tags --refs --sort=-v:refname https://github.com/docker/mcp-gateway 'v*' \
+    | awk -F/ '!t && $NF ~ /^v[0-9]+[.][0-9]+[.][0-9]+$/ {t=$NF} END {if (!t) exit 1; print t}')"; \
     fi; \
-    curl -fsSL -o /tmp/docker-mcp.tar.gz \
+    curl --retry 3 --retry-connrefused -fsSL -o /tmp/docker-mcp.tar.gz \
     "https://github.com/docker/mcp-gateway/releases/download/${tag}/docker-mcp-linux-${TARGETARCH}.tar.gz"; \
     tar -xzf /tmp/docker-mcp.tar.gz -C /home/vscode/.docker/cli-plugins docker-mcp; \
     rm -f /tmp/docker-mcp.tar.gz; \
