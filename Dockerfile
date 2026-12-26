@@ -80,18 +80,23 @@ LABEL org.opencontainers.image.licenses="MIT"
 #   - For IMAGE-based devcontainers, `overrideCommand` defaults to true: the
 #     CLI replaces the image's ENTRYPOINT+CMD with its own sleep loop, so
 #     entrypoint.sh never runs and its setup never happens.
-#   - `postStartCommand` runs on EVERY container start, in the workspace
-#     folder, as the remoteUser. That workspace-folder CWD is a better PWD for
-#     project-file detection than the PID-1 entrypoint's WORKDIR /workspaces
-#     (which sits one level above the actual project).
+#   - `postStartCommand` runs on every `devcontainer up` that starts the
+#     container, in the workspace folder, as the remoteUser. That
+#     workspace-folder CWD is a better PWD for project-file detection than the
+#     PID-1 entrypoint's WORKDIR /workspaces (which sits one level above the
+#     actual project).
 #
 # The named-object form (`{"sandbox-setup": "..."}`) is used deliberately: the
 # spec collects lifecycle commands from image metadata AND user config and
 # merges named entries by key, so a consumer-defined `postStartCommand` in
 # their own devcontainer.json composes with ours instead of colliding with /
 # overwriting it.
+#
+# `entrypoint` covers what postStartCommand does not: a plain `docker start` or
+# a Docker daemon restart. The CLI runs it from PID 1 on every container start;
+# see on-start.sh.
 ###############################################################################
-LABEL devcontainer.metadata='[{"postStartCommand": {"sandbox-setup": "/opt/devcontainer/setup.sh"}}]'
+LABEL devcontainer.metadata='[{"postStartCommand": {"sandbox-setup": "/opt/devcontainer/setup.sh"}, "entrypoint": "/opt/devcontainer/on-start.sh"}]'
 
 ###############################################################################
 # Copy the repo-root entrypoint and the `claude/` helper directory into the
@@ -130,11 +135,12 @@ USER root
 
 COPY entrypoint.sh /opt/devcontainer/
 COPY setup.sh /opt/devcontainer/
+COPY on-start.sh /opt/devcontainer/
 COPY claude/ /opt/devcontainer/claude/
 COPY --chown=vscode:vscode claude/justfile /home/vscode/justfile
 COPY --chown=vscode:vscode claude/claude-helpers.sh /home/vscode/claude-helpers.sh
 
-RUN chmod +x /opt/devcontainer/entrypoint.sh /opt/devcontainer/setup.sh /opt/devcontainer/claude/*.sh
+RUN chmod +x /opt/devcontainer/entrypoint.sh /opt/devcontainer/setup.sh /opt/devcontainer/on-start.sh /opt/devcontainer/claude/*.sh
 
 ###############################################################################
 # Interactive-shell setup hook for the `docker exec` path.
