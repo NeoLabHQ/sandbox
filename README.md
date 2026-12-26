@@ -261,6 +261,7 @@ Bind-mount selected parts of the host's `~/.claude/` to share your personal inst
 - `CLAUDE.md`, `rules/`, `skills/`, `agents/` and `commands/` hold your personal instructions. The mounts are writable, so an agent in any container can change what Claude follows on your host. Append `,readonly` to a mount to prevent that.
 - `projects/` holds session transcripts and auto-memory, so they survive container removal. Every container can read the transcripts of all your projects.
 - Sessions are keyed by working directory path, so projects mounted at the same container path share one history.
+- A worktree with a different folder name has a different path, even on the same branch, so `claude --resume` doesn't list its old sessions. Press `Ctrl+A` in the session list to show all projects, or run `claude --resume <session-id>` from any folder.
 
 ---
 
@@ -690,6 +691,11 @@ Copy the [.orca/](https://github.com/NeoLabHQ/sandbox/tree/master/.orca) folder 
 
 1. **Turn on Cloud VM.** Go to **Settings → Experimental** and enable **Cloud VM**. While it is off, Orca hides the recipe options under **Run on** in the create worktree dialog. This feature is experimental in Orca.
 2. **Create a new workspace (worktree).** In the create dialog, choose the **Dev container (local)** recipe under **Run on**.
+
+### After a computer or Docker restart
+
+Start the workspace's container, for example from Docker Desktop. The Orca server inside it starts by itself within a few seconds, and Orca reconnects to it.
+
 
 ---
 
