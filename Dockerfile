@@ -86,17 +86,16 @@ LABEL org.opencontainers.image.licenses="MIT"
 #     PID-1 entrypoint's WORKDIR /workspaces (which sits one level above the
 #     actual project).
 #
-# The named-object form (`{"sandbox-setup": "..."}`) is used deliberately: the
-# spec collects lifecycle commands from image metadata AND user config and
-# merges named entries by key, so a consumer-defined `postStartCommand` in
-# their own devcontainer.json composes with ours instead of colliding with /
-# overwriting it.
+# The command is a plain string on purpose: the CLI streams the output of a
+# string command, but holds back the output of a named-object one until it ends,
+# so a slow `mise install` looks like a hang. A consumer's own postStartCommand
+# does not replace ours; the CLI runs the commands of all metadata entries.
 #
 # `entrypoint` covers what postStartCommand does not: a plain `docker start` or
 # a Docker daemon restart. The CLI runs it from PID 1 on every container start;
 # see on-start.sh.
 ###############################################################################
-LABEL devcontainer.metadata='[{"postStartCommand": {"sandbox-setup": "/opt/devcontainer/setup.sh"}, "entrypoint": "/opt/devcontainer/on-start.sh"}]'
+LABEL devcontainer.metadata='[{"postStartCommand": "/opt/devcontainer/setup.sh", "entrypoint": "/opt/devcontainer/on-start.sh"}]'
 
 ###############################################################################
 # Copy the repo-root entrypoint and the `claude/` helper directory into the
